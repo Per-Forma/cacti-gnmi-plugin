@@ -229,7 +229,7 @@ reads preserve stale PID files for trusted lifecycle cleanup.
 | Symptom | Likely cause | First check |
 |---------|--------------|-------------|
 | Daemon won't start | No enabled subscription with metrics | Add a subscription + metric |
-| Dashboard shows `critical`/stale | Connection or auth failure | Daemon log: `plugins/gnmi/runtime/logs/device_<id>.log` |
+| Dashboard shows `critical`/stale | Connection or auth failure | Daemon log: `plugins/gnmi/runtime/logs/device_<id>.log` (follow with `tail -F`; at most 30 MiB per device, including `.log.1`–`.log.5`) |
 | Graph empty / NaN | Wrong RRD type, or metric name mismatch | Bridge output (see below) |
 | "Unsaved Changes Detected" on device form | (Resolved) modal sub-forms now detached from host form | Re-deploy latest plugin |
 | Banner about missing deps | venv/system packages missing | `SELECT * FROM settings WHERE name LIKE 'gnmi_req_%'` |

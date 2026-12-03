@@ -635,3 +635,107 @@ def test_main_shuts_down_after_daemon_crash(monkeypatch, tmp_path):
 
 def test_signal_handler_is_nonfatal():
     daemon.signal_handler(signal.SIGTERM, None)
+
+
+def _info_messages(caplog):
+    return [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
+
+
+def test_sample_and_storage_details_stay_out_of_info(instance, monkeypatch, caplog):
+    instance._subscription_by_instance = {"eth0": instance.config["subscriptions"][0]}
+    monkeypatch.setattr(instance.sample_buffer, "should_write", lambda interval: True)
+    monkeypatch.setattr(daemon.time, "time", lambda: 20.0)
+    instance.last_sample_time = 1.0
+    dumps = Mock(return_value="{}")
+    monkeypatch.setattr(daemon.json, "dumps", dumps)
+
+    with caplog.at_level(logging.DEBUG):
+        instance.process_sample_with_config("eth0", {"in-octets": 5})
+        daemon.log_debug_json(daemon.logger, "Subscription request: %s", {"password": "secret", "subscription": []})
+
+    info = _info_messages(caplog)
+    assert not any("Received telemetry_entry" in message or "Storage updated" in message for message in info)
+    assert any(message.startswith("Collection summary") for message in info)
+    summary = next(message for message in info if message.startswith("Collection summary"))
+    assert "in_octets" not in summary
+    assert "password" not in summary
+    assert "secret" not in summary
+    # DEBUG is disabled for this assertion's logger level check below.
+    daemon.logger.setLevel(logging.INFO)
+    dumps.reset_mock()
+    daemon.log_debug_json(daemon.logger, "Subscription request: %s", {"password": "secret"})
+    dumps.assert_not_called()
+
+
+def test_collection_summary_waits_five_minutes(instance, monkeypatch, caplog):
+    instance._subscription_by_instance = {"eth0": instance.config["subscriptions"][0]}
+    monkeypatch.setattr(instance.sample_buffer, "should_write", lambda interval: True)
+    clock = {"now": 0.0}
+    instance._monotonic = lambda: clock["now"]
+
+    def flush():
+        with caplog.at_level(logging.INFO):
+            instance.process_sample_with_config("eth0", {"in-octets": 5})
+
+    flush()
+    first = len([message for message in _info_messages(caplog) if message.startswith("Collection summary")])
+    clock["now"] = 299
+    flush()
+    second = len([message for message in _info_messages(caplog) if message.startswith("Collection summary")])
+    clock["now"] = 300
+    flush()
+    third = len([message for message in _info_messages(caplog) if message.startswith("Collection summary")])
+    assert (first, second, third) == (1, 1, 2)
+
+
+def test_repeated_application_errors_summarize_once_per_minute(instance):
+    clock = {"now": 0.0}
+    instance._monotonic = lambda: clock["now"]
+    records = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = Capture(level=logging.ERROR)
+    daemon.logger.addHandler(handler)
+    try:
+        instance.log_repeated_error("connect", "down", "Connection/subscription failed: down")
+        instance.log_repeated_error("connect", "down", "Connection/subscription failed: down")
+        instance.log_repeated_error("connect", "down", "Connection/subscription failed: down")
+        assert len(records) == 2
+        assert records[0] == "Connection/subscription failed: down"
+        assert "Suppressed" in records[1]
+        clock["now"] = 61
+        instance.log_repeated_error("connect", "still-down", "Connection/subscription failed: still-down")
+        assert records[-1] == "Connection/subscription failed: still-down"
+        instance.log_repeated_error("connect", "auth", "Connection/subscription failed: auth")
+        assert records[-1] == "Connection/subscription failed: auth"
+    finally:
+        daemon.logger.removeHandler(handler)
+
+
+def test_storage_records_log_health_without_breaking_legacy_readers(instance):
+    instance.write_storage({"eth0": {"in_octets": 1}})
+    stored = json.loads(instance.storage_file.read_text())
+    assert stored["log_status"] == "ok"
+    assert stored["log_dropped_bytes"] == 0
+    assert stored["log_last_error"] is None
+    assert stored["daemon_status"] == instance.connection_status
+
+
+def test_check_health_does_not_construct_a_log_sink(monkeypatch, tmp_path, capsys):
+    constructed = []
+
+    class SpySink:
+        def __init__(self, *args, **kwargs):
+            constructed.append((args, kwargs))
+
+    monkeypatch.setattr("scripts.gnmi_log_sink.LogSink", SpySink)
+    (tmp_path / "device_1.json").write_text("{}")
+    monkeypatch.setattr(daemon.sys, "argv", ["daemon", "--device-id", "1", "--check-health", "--storage-dir", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        daemon.main()
+    assert exc.value.code == 1
+    assert constructed == []
+    assert "password" not in capsys.readouterr().out

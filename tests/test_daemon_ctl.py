@@ -3,6 +3,8 @@
 import json
 import os
 import signal
+import subprocess
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -182,10 +184,18 @@ def test_start_reports_launch_and_verification_failures(controller, monkeypatch,
     assert controller.start(1, config_file=str(config_file)) is False
     assert "failed to start" in capsys.readouterr().err
 
+    # The rotating log is opened by the child sink, not by an append in the controller.
+    # An unusable log directory still has to fail here, with a bounded message.
     monkeypatch.setattr(controller, "is_running", lambda device_id: False)
-    monkeypatch.setattr(ctl.os, "open", Mock(side_effect=OSError("no log")))
+    monkeypatch.setattr(controller, "runtime_ready", ctl.DaemonController.runtime_ready.__get__(controller))
+    blocked = controller.log_dir / "not-a-directory"
+    blocked.write_text("x")
+    controller.log_dir = blocked
     assert controller.start(1, config_file=str(config_file)) is False
-    assert "no log" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "runtime directory" in error or "log" in error
+    assert "password" not in error
+    assert len(error) < 4000
 
 
 def test_start_rejects_unreadable_config_file(controller, monkeypatch, capsys):
@@ -285,7 +295,7 @@ class FakeController:
     def __init__(self, **kwargs):
         self.__class__.calls.append(("init", kwargs))
 
-    def start(self, *args):
+    def start(self, *args, debug=False):
         self.__class__.calls.append(("start", args))
         return self.result
 
@@ -293,7 +303,7 @@ class FakeController:
         self.__class__.calls.append(("stop", args, kwargs))
         return self.result
 
-    def restart(self, *args):
+    def restart(self, *args, debug=False):
         self.__class__.calls.append(("restart", args))
         return self.result
 
@@ -366,3 +376,54 @@ def test_main_handles_controller_initialization_and_command_errors(monkeypatch, 
     with pytest.raises(SystemExit) as exc:
         ctl.main()
     assert exc.value.code == 1
+
+
+def test_start_captures_a_pipe_and_forwards_debug(controller, monkeypatch):
+    running = iter([False, True])
+    monkeypatch.setattr(controller, "is_running", lambda device_id: next(running))
+    monkeypatch.setattr(controller, "read_pid", lambda device_id: 456)
+    monkeypatch.setattr(controller, "runtime_ready", lambda: True)
+    monkeypatch.setattr(ctl.time, "sleep", lambda seconds: None)
+    popen = Mock(return_value=Mock(stdout=Mock(fileno=lambda: object()), poll=lambda: None))
+    monkeypatch.setattr(ctl.subprocess, "Popen", popen)
+
+    assert controller.start(8, config={"hostname": "router"}, debug=True) is True
+
+    assert popen.call_args.kwargs["stdout"] is subprocess.PIPE
+    assert popen.call_args.kwargs["stderr"] is subprocess.STDOUT
+    command = popen.call_args.args[0]
+    assert "--log-dir" in command
+    assert "--debug" in command
+    opened_logs = [
+        path for path in controller.log_dir.iterdir()
+        if path.name.startswith("device_8.log")
+    ]
+    assert opened_logs == []
+
+
+def test_pending_child_is_not_launched_again(controller, monkeypatch):
+    marker = controller.storage_dir / ".device_4.starting"
+    marker.write_text(json.dumps({"pid": os.getpid(), "deadline_epoch": time.time() + 30}))
+    popen = Mock()
+    monkeypatch.setattr(ctl.subprocess, "Popen", popen)
+    monkeypatch.setattr(controller, "runtime_ready", lambda: True)
+
+    assert controller.start(4, config={"hostname": "router"}) is True
+    popen.assert_not_called()
+
+
+def test_startup_deadline_reaps_a_child_that_never_becomes_ready(controller, tmp_path):
+    sleeper = tmp_path / "sleeper.py"
+    sleeper.write_text("import time\ntime.sleep(30)\n")
+    controller.daemon_script = sleeper
+    started = time.monotonic()
+    try:
+        ok = controller.start(5, config={"hostname": "router"})
+        elapsed = time.monotonic() - started
+        # The old half-second sleep is not a readiness deadline. A child that
+        # never publishes a PID has to be reaped inside the 10 second budget.
+        assert ok is False
+        assert 9 <= elapsed < 12
+        assert not controller.get_pid_file(5).exists()
+    finally:
+        subprocess.run(["pkill", "-f", str(sleeper)], check=False)

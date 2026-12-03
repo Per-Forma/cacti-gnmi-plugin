@@ -319,9 +319,12 @@ docker exec -u www-data cacti_app /var/www/html/cacti/plugins/gnmi/venv/bin/pyth
 - Data updates slower than expected
 
 **Diagnosis:**
+
+Per-write `write_interval` lines are DEBUG. Normal INFO logs emit a `Collection summary` at most every five minutes, so they cannot prove individual write gaps. Use explicit DEBUG for one collector, or the JSON/RRD continuity checks, and return to INFO by restarting without `--debug`.
+
 ```bash
-# Check recent logs for write_interval values
-docker exec cacti_app tail -100 /var/www/html/cacti/plugins/gnmi/runtime/logs/device_1.log | grep "write_interval"
+# DEBUG per-write lines. Do not enable per-sample INFO just to feed the analyzer.
+docker exec cacti_app tail -n 100 /var/www/html/cacti/plugins/gnmi/runtime/logs/device_1.log | grep "write_interval"
 ```
 
 **Acceptable Range:** 10-15 seconds
@@ -585,13 +588,15 @@ docker exec cacti_app tail -1000 /var/www/html/cacti/plugins/gnmi/runtime/logs/d
 ### Enable Debug Logging
 
 ```bash
-# Restart daemon with debug logging
+# Restart one collector with explicit DEBUG. Restart again without --debug to return to INFO.
 docker exec -u www-data cacti_app /var/www/html/cacti/plugins/gnmi/venv/bin/python3 /var/www/html/cacti/plugins/gnmi/scripts/gnmi_daemon_ctl.py restart \
-  --device-id 1 --config-file /tmp/gnmi_config.json
+  --device-id 1 --config-file /tmp/gnmi_config.json --debug
 
-# View logs with debug info
-docker exec cacti_app tail -f /var/www/html/cacti/plugins/gnmi/runtime/logs/device_1.log
+# Follow the active log across rotation. tail -f stays on the old inode.
+docker exec cacti_app tail -F /var/www/html/cacti/plugins/gnmi/runtime/logs/device_1.log
 ```
+
+Each device keeps at most 30 MiB: `device_<id>.log` plus `device_<id>.log.1` through `.log.5`. The collector rotates these files itself. Remove any logrotate or copytruncate rule for them. A startup failure names the log directory and the normalization deadline; it does not dump the device configuration.
 
 ### Collect Diagnostic Bundle
 

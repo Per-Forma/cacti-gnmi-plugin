@@ -11,6 +11,7 @@ if (!defined('CACTI_VERSION')) {
 }
 
 require_once __DIR__ . '/access.php';
+require_once __DIR__ . '/log_retention.php';
 
 /**
  * Log an event to the audit trail.
@@ -298,7 +299,10 @@ function gnmi_get_daemon_stats($device_id) {
 		'data_age_seconds' => null,
 		'json_file_size_kb' => 0,
 		'log_file_size_kb' => 0,
-		'log_line_count' => 0,
+		'log_retained_bytes' => 0,
+		'log_bytes_scanned' => 0,
+		'log_lines_scanned' => 0,
+		'log_window_limited' => false,
 		'recent_errors' => array()
 	);
 
@@ -325,21 +329,25 @@ function gnmi_get_daemon_stats($device_id) {
 		$stats['json_file_size_kb'] = round(filesize($json_file) / 1024, 2);
 	}
 
-	if (file_exists($log_file)) {
-		$stats['log_file_size_kb'] = round(filesize($log_file) / 1024, 2);
-		$stats['log_line_count'] = count(file($log_file));
-
-		// Extract recent errors (last 10 lines containing 'ERROR')
-		$log_lines = file($log_file);
-		$error_lines = array();
-		foreach (array_reverse($log_lines) as $line) {
-			if (stripos($line, 'ERROR') !== false) {
-				$error_lines[] = trim($line);
-				if (count($error_lines) >= 10) break;
-			}
+	// Size and errors come from a bounded tail of the segment set. Reading the
+	// whole active log on every dashboard refresh is what made a busy collector
+	// expensive, and it missed errors that had already rotated.
+	$retained = 0;
+	foreach (gnmi_log_segment_paths($logs_dir, $device_id) as $segment) {
+		if (is_link($segment) || !is_file($segment)) {
+			continue;
 		}
-		$stats['recent_errors'] = $error_lines;
+		$retained += (int) @filesize($segment);
 	}
+	$stats['log_retained_bytes'] = $retained;
+	if (is_file($log_file) && !is_link($log_file)) {
+		$stats['log_file_size_kb'] = round(filesize($log_file) / 1024, 2);
+	}
+	$window = gnmi_read_log_window($logs_dir, $device_id, 262144, 10);
+	$stats['log_bytes_scanned'] = $window['bytes_scanned'];
+	$stats['log_lines_scanned'] = $window['lines_scanned'];
+	$stats['log_window_limited'] = $window['window_limited'];
+	$stats['recent_errors'] = $window['errors'];
 
 	return $stats;
 }

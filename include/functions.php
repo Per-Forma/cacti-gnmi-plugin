@@ -9,6 +9,7 @@ if (!defined('CACTI_VERSION')) {
 
 require_once __DIR__ . '/access.php';
 require_once __DIR__ . '/poller_bridge.php';
+require_once __DIR__ . '/log_retention.php';
 
 // Constants for template/data input provisioning
 if (!defined('GNMI_DATA_INPUT_NAME')) {
@@ -1629,6 +1630,15 @@ function gnmi_cleanup_orphans($manual = false, &$result = null) {
 	$orphans = array_merge($orphans_from_files, $orphans_from_processes);
 	$result = array('orphans_found' => count($orphans), 'processes_stopped' => 0);
 
+	// Segment-only remnants have no PID. A failed device query must not
+	// classify those files as deleted, so a non-array result skips the sweep.
+	if (function_exists('db_fetch_assoc')) {
+		$all_devices = db_fetch_assoc('SELECT id FROM plugin_gnmi_devices');
+		if (is_array($all_devices)) {
+			gnmi_cleanup_unreferenced_log_segments($logs_dir, array_column($all_devices, 'id'));
+		}
+	}
+
 	if (empty($orphans)) {
 		return 0;  // No orphans to clean up
 	}
@@ -1667,6 +1677,11 @@ function gnmi_cleanup_orphans($manual = false, &$result = null) {
 			cacti_log("gNMI: Removing stale files for device_id=$device_id (PID=$pid not running)", false, 'POLLER', POLLER_VERBOSITY_DEBUG);
 		}
 
+		// A duplicate is an extra process. Its owner's PID, config, and logs stay.
+		if ($reason === 'duplicate') {
+			continue;
+		}
+
 		// Clean up all files for this orphaned device
 		gnmi_remove_orphan_pid_file($pid_file);
 
@@ -1680,9 +1695,10 @@ function gnmi_cleanup_orphans($manual = false, &$result = null) {
 			@unlink($json_file);
 		}
 
-		$log_file = "$logs_dir/device_{$device_id}.log";
-		if (file_exists($log_file)) {
-			@unlink($log_file);
+		// Disabled devices and duplicate processes keep the owner's bounded logs.
+		// Only a device that is confirmed absent from the database loses them.
+		if ($reason !== 'duplicate' && gnmi_orphan_should_remove_logs($reason, $reason !== 'lookup_failed')) {
+			gnmi_remove_log_segments($logs_dir, $device_id, true);
 		}
 	}
 
@@ -1954,6 +1970,11 @@ function gnmi_start_daemon(array $device) {
 	$logs_dir = gnmi_get_logs_dir();
 	$pid_file = "$storage_dir/device_{$device_id}.pid";
 
+	if (gnmi_daemon_start_is_pending($storage_dir, $device_id)) {
+		cacti_log("gNMI: Collector start already pending for device $device_id", false, 'POLLER', POLLER_VERBOSITY_DEBUG);
+		return true;
+	}
+
 	// STEP 1: Validate PID file (prevent duplicate starts)
 	$pid_check = gnmi_validate_pid_file($device_id, $pid_file);
 
@@ -2022,6 +2043,11 @@ function gnmi_restart_daemon(array $device) {
 	if (!is_array($enabled_row) || (int) $enabled_row['enabled'] !== 1) {
 		cacti_log("gNMI: Not starting collector for disabled device $device_id", false, 'POLLER', POLLER_VERBOSITY_LOW);
 		return false;
+	}
+
+	if (gnmi_daemon_start_is_pending(gnmi_get_storage_dir(), $device_id)) {
+		cacti_log("gNMI: Collector start already pending for device $device_id", false, 'POLLER', POLLER_VERBOSITY_DEBUG);
+		return true;
 	}
 
 	// Ensure gnmi_log_event() is available regardless of call context
