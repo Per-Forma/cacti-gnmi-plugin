@@ -40,7 +40,13 @@ from typing import Dict, Optional, Any, Deque, List, Set
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from gnmi_runtime import chmod_private_file, ensure_private_dir, storage_dir as default_storage_dir
+from gnmi_runtime import (
+    chmod_private_file,
+    ensure_private_dir,
+    log_dir as default_log_dir,
+    storage_dir as default_storage_dir,
+)
+from gnmi_log_sink import LockBusy, LogSink, StartupLogError, log_debug_json
 from gnmi_tls import (
     apply_tls_cipher_policy,
     tls_cipher_policy_label,
@@ -474,6 +480,12 @@ class GNMIDaemon:
         self.start_time = time.time()
         self.last_sample_time: Optional[float] = None
         self.reconnection_count = 0
+        # Log health is additive. Readers that predate these fields keep working.
+        self.log_sink = None
+        self.write_failure_count = 0
+        self._monotonic = time.monotonic
+        self._last_summary_at = None
+        self._error_state = {}
 
         # Configuration polling
         self.config_poll_interval = 60  # Poll database every 60 seconds
@@ -483,11 +495,13 @@ class GNMIDaemon:
         logger.info(f"Storage: {self.storage_file}")
 
     def write_pid_file(self):
-        """Acquire the lifetime lock and write the PID file for health checks."""
-        lock = None
+        """Publish the PID. Reuse a lock reserved before logging when one exists."""
+        lock = self._pid_lock_handle
+        acquired_here = lock is None
         try:
-            lock = open(self.pid_lock_file, 'a+')
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if acquired_here:
+                lock = open(self.pid_lock_file, 'a+')
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             chmod_private_file(self.pid_lock_file)
             fd = os.open(self.pid_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
             with os.fdopen(fd, 'w') as f:
@@ -500,7 +514,7 @@ class GNMIDaemon:
             logger.error(f"Another daemon already owns the device-{self.device_id} runtime lock")
         except Exception as e:
             logger.error(f"Failed to write PID file: {e}")
-        if lock is not None:
+        if acquired_here and lock is not None:
             lock.close()
         return False
 
@@ -563,6 +577,9 @@ class GNMIDaemon:
                 "tls_cipher_policy": self.config.get('tls_cipher_policy', 'default'),
                 "rejected_subscription_paths": sorted(self._rejected_subscription_paths),
                 "unmatched_instance_count": self.unmatched_instance_count,
+                "log_status": self.log_sink.status if self.log_sink is not None else "ok",
+                "log_dropped_bytes": self.log_sink.dropped_bytes if self.log_sink is not None else 0,
+                "log_last_error": self.log_sink.last_error if self.log_sink is not None else None,
                 "metric_groups": metric_groups if metric_groups else {},
                 "samples_history": self.sample_buffer.get_samples_history_by_instance(),
             }
@@ -623,6 +640,51 @@ class GNMIDaemon:
                 return canonical
         return None
 
+    def maybe_log_collection_summary(self):
+        """INFO summary at most every five minutes. No sample values or config."""
+        now = self._monotonic()
+        if self._last_summary_at is not None and now - self._last_summary_at < 300:
+            return
+        self._last_summary_at = now
+        if self.last_sample_time is None:
+            age = "none"
+        else:
+            age = f"{max(0.0, time.time() - self.last_sample_time):.1f}s"
+        logger.info(
+            "Collection summary received=%s stored=%s age=%s write_failures=%s",
+            self.sample_count,
+            self.write_count,
+            age,
+            self.write_failure_count,
+        )
+
+    def log_repeated_error(self, category, signature, message, exc_info=False):
+        """Log the first, changed, or recovered error. Summarize repeats once a minute.
+
+        State is one signature per existing diagnostic category, not a map of
+        every distinct exception string.
+        """
+        now = self._monotonic()
+        state = self._error_state.setdefault(category, {
+            "signature": None,
+            "suppressed": 0,
+            "summary_emitted": False,
+            "last": None,
+        })
+        changed = state["signature"] != signature
+        expired = state["last"] is None or now - state["last"] >= 60
+        if changed or expired:
+            logger.error("%s", message, exc_info=exc_info)
+            state["signature"] = signature
+            state["suppressed"] = 0
+            state["summary_emitted"] = False
+            state["last"] = now
+            return
+        state["suppressed"] += 1
+        if not state["summary_emitted"]:
+            logger.error("Suppressed %s repeated %s errors", state["suppressed"], category)
+            state["summary_emitted"] = True
+
     def process_sample_with_config(self, instance: str, raw_metrics: Dict[str, Any]):
         """
         Process a gNMI telemetry update for a specific subscription instance.
@@ -681,11 +743,18 @@ class GNMIDaemon:
                     self.write_storage(aggregated)
                     write_duration = time.time() - write_start
                     self.sample_buffer.mark_written()
-                    logger.info(
-                        f"Storage updated (samples: {self.sample_count}, writes: {self.write_count}, "
-                        f"instances: {len(aggregated)}, write_interval: {elapsed_since_last_write:.1f}s, "
-                        f"write_time: {write_duration*1000:.1f}ms)"
+                    # Per-write detail is DEBUG. INFO keeps one summary per five minutes
+                    # so a healthy collector cannot fill the disk with sample lines.
+                    logger.debug(
+                        "Storage updated (samples: %s, writes: %s, instances: %s, "
+                        "write_interval: %.1fs, write_time: %.1fms)",
+                        self.sample_count,
+                        self.write_count,
+                        len(aggregated),
+                        elapsed_since_last_write,
+                        write_duration * 1000,
                     )
+                    self.maybe_log_collection_summary()
 
         except Exception as e:
             logger.error(f"Error processing sample for instance={instance}: {e}", exc_info=True)
@@ -887,17 +956,21 @@ class GNMIDaemon:
 
             # Start subscription (returns generator)
             # NOTE: Use subscribe() not subscribe_stream() to match POC behavior
-            logger.info(f"Starting subscription with {len(subscribe_paths)} paths")
-            logger.info(f"DEBUG: Subscription request: {json.dumps(subscribe_request, indent=2)}")
+            logger.info("Starting subscription with %s paths", len(subscribe_paths))
+            log_debug_json(logger, "Subscription request: %s", subscribe_request)
 
             # Use subscribe() method like POC does (not subscribe_stream)
             subscription_generator = self.gnmi_client.subscribe(subscribe_request)
-            logger.info(f"DEBUG: Got subscription generator: {type(subscription_generator)}")
+            logger.debug("Got subscription generator: %s", type(subscription_generator))
 
             iteration_count = 0
             for telemetry_entry in subscription_generator:
                 iteration_count += 1
-                logger.info(f"DEBUG: Received telemetry_entry #{iteration_count}, type: {type(telemetry_entry)}")
+                logger.debug(
+                    "Received telemetry_entry #%s, type: %s",
+                    iteration_count,
+                    type(telemetry_entry),
+                )
 
                 # Parse protobuf response to dictionary (like POC does)
                 try:
@@ -988,9 +1061,11 @@ class GNMIDaemon:
             # Log detailed error information
             error_msg = f"{type(e).__name__}: {str(e)}"
             self.error_count += 1
-            logger.error(
+            self.log_repeated_error(
+                "connect",
+                error_msg,
                 f"Connection/subscription failed (error #{self.error_count}): {error_msg}",
-                exc_info=True
+                exc_info=True,
             )
             self.last_error = error_msg
             self.connection_status = "error"
@@ -1118,10 +1193,15 @@ class GNMIDaemon:
         except Exception as e:
             logger.error(f"Error updating final status: {e}")
 
-        # Remove PID file
-        self.remove_pid_file()
-
+        # Finish the log while this process still owns the device lock.
+        # A line written after unlock can land in the next collector's file.
         logger.info("Daemon shutdown complete")
+        if self.log_sink is not None:
+            self.log_sink.close(deadline=2)
+        self.remove_pid_file()
+        if self.log_sink is not None:
+            self.log_sink._lock_handle = None
+            self.log_sink = None
 
     def request_shutdown(self):
         """Request loop termination without writing final state in a signal handler."""
@@ -1221,7 +1301,47 @@ def signal_handler(signum, frame):
     pass
 
 
-def main():
+class _SinkHandler(logging.Handler):
+    """Send Python diagnostics through the bounded sink, not an inherited file."""
+
+    def __init__(self, sink):
+        super().__init__()
+        self.sink = sink
+
+    def emit(self, record):
+        try:
+            self.sink.write_record(self.format(record))
+        except Exception:
+            self.handleError(record)
+
+
+def install_sink_logging(sink):
+    """Replace the process logger with the rotating sink handler."""
+    handler = _SinkHandler(sink)
+    handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+    logger.handlers = [handler]
+    logger.propagate = False
+
+
+def prepare_collector_sink(args):
+    """Reserve the device lock and open the sink before any gRPC import."""
+    storage = Path(args.storage_dir) if args.storage_dir else Path(default_storage_dir())
+    logs = Path(args.log_dir) if args.log_dir else Path(default_log_dir())
+    sink = LogSink(
+        logs,
+        args.device_id,
+        lock_path=storage / f".device_{args.device_id}.pid.lock",
+    )
+    try:
+        sink.reserve_lock()
+        sink.start()
+    except (StartupLogError, LockBusy, OSError) as exc:
+        print(f"Error: log sink unavailable: {exc}", file=sys.stderr)
+        sys.exit(1)
+    return sink
+
+
+def main(argv=None):
     """Main entry point."""
     parser = argparse.ArgumentParser(
         description='gNMI Daemon for Cacti Plugin',
@@ -1250,6 +1370,13 @@ def main():
     )
 
     parser.add_argument(
+        '--log-dir',
+        type=str,
+        default=None,
+        help=f'Log directory (default: {default_log_dir()})'
+    )
+
+    parser.add_argument(
         '--check-health',
         action='store_true',
         help='Check daemon health and exit'
@@ -1261,47 +1388,72 @@ def main():
         help='Enable debug logging'
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    # Set log level
     if args.debug:
         logger.setLevel(logging.DEBUG)
 
-    # Health check mode
+    # Health stays on the process stdout contract and must not rotate logs.
     if args.check_health:
         health = GNMIDaemon.check_health(args.device_id, args.storage_dir)
         print(json.dumps(health, indent=2))
         sys.exit(0 if health['running'] else 1)
 
-    # Load configuration
+    # Load configuration before touching the log so a usage error stays quiet.
     # TODO: Phase 2.7 - Load from database
     if args.config_file:
         with open(args.config_file, 'r') as f:
             config = json.load(f)
     else:
-        # For now, require config file
-        # Phase 2.7 will query database
         logger.error("--config-file required (database loading not yet implemented)")
         sys.exit(1)
 
-    # Create daemon instance
-    daemon = GNMIDaemon(
-        device_id=args.device_id,
-        config=config,
-        storage_dir=args.storage_dir
-    )
-
-    # Register signal handlers
-    signal.signal(signal.SIGTERM, lambda s, f: daemon.request_shutdown())
-    signal.signal(signal.SIGINT, lambda s, f: daemon.request_shutdown())
-
-    # Run daemon
+    sink = prepare_collector_sink(args)
+    previous_handlers = list(logger.handlers)
+    previous_propagate = logger.propagate
+    startup_fd = os.dup(1)
+    saved_stdout = sink.attach_standard_streams()
+    install_sink_logging(sink)
+    daemon = None
     try:
+        daemon = GNMIDaemon(
+            device_id=args.device_id,
+            config=config,
+            storage_dir=args.storage_dir
+        )
+        daemon.log_sink = sink
+        daemon._pid_lock_handle = sink._lock_handle
+        sink.sync(timeout=2)
+        publish_pid = getattr(daemon, "write_pid_file", None)
+        if publish_pid is not None and not publish_pid():
+            print("Error: could not publish the collector PID", file=sys.stderr)
+            sys.exit(1)
+        os.write(startup_fd, b"ready\n")
+        os.close(startup_fd)
+        startup_fd = None
+
+        signal.signal(signal.SIGTERM, lambda s, f: daemon.request_shutdown())
+        signal.signal(signal.SIGINT, lambda s, f: daemon.request_shutdown())
         daemon.run()
+    except SystemExit:
+        raise
     except Exception as e:
         logger.error(f"Daemon crashed: {e}", exc_info=True)
-        daemon.shutdown()
+        if daemon is not None:
+            daemon.shutdown()
         sys.exit(1)
+    finally:
+        if startup_fd is not None:
+            os.close(startup_fd)
+        if saved_stdout is not None:
+            os.dup2(saved_stdout, 1)
+            os.dup2(saved_stdout, 2)
+            os.close(saved_stdout)
+        logger.handlers = previous_handlers
+        logger.propagate = previous_propagate
+        if not sink._closed:
+            sink.close()
+            sink.release_lock()
 
 
 if __name__ == '__main__':

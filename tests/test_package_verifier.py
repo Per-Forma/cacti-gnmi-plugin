@@ -73,6 +73,12 @@ def complete_files():
     return {name: b'fixture' for name in names}
 
 
+def test_release_copy_lists_include_log_sink():
+    for relative in ('deployment/package_beta.sh', 'deploy_plugin.sh'):
+        text = Path(relative).read_text()
+        assert 'gnmi_log_sink.py' in text, relative
+
+
 def test_accepts_complete_package(tmp_path):
     archive, checksum = make_archive(tmp_path, complete_files())
     root = verifier.verify(archive, checksum, tmp_path / 'out')

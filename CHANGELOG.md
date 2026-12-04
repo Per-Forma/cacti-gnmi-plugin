@@ -9,6 +9,7 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Bound each collector log to 30 MiB. Routine telemetry is no longer logged at INFO, and the dashboard reads a fixed recent window instead of the whole file.
 - Keep a paused gNMI device on the status dashboard with health **Paused**.
   Daemon state and data age stay factual, and Restart stays hidden until
   collection is enabled again.

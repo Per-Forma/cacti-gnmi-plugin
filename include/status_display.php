@@ -169,7 +169,9 @@ function gnmi_render_device_detail($device) {
 			'data_age_seconds' => null,
 			'json_file_size_kb' => 0,
 			'log_file_size_kb' => 0,
-			'log_line_count' => 0,
+			'log_retained_bytes' => 0,
+			'log_lines_scanned' => 0,
+			'recent_errors' => array(),
 		);
 	}
 
@@ -183,7 +185,9 @@ function gnmi_render_device_detail($device) {
 	$html .= '<tr><td><strong>Memory Usage:</strong></td><td>' . $stats['memory_mb'] . ' MB</td></tr>';
 	$html .= '<tr><td><strong>Data Age:</strong></td><td>' . ($stats['data_age_seconds'] !== null ? $stats['data_age_seconds'] . 's' : 'No data') . '</td></tr>';
 	$html .= '<tr><td><strong>JSON File Size:</strong></td><td>' . $stats['json_file_size_kb'] . ' KB</td></tr>';
-	$html .= '<tr><td><strong>Log File Size:</strong></td><td>' . $stats['log_file_size_kb'] . ' KB (' . $stats['log_line_count'] . ' lines)</td></tr>';
+	$retained_kb = round(((int) ($stats['log_retained_bytes'] ?? 0)) / 1024, 2);
+	$html .= '<tr><td><strong>Log File Size:</strong></td><td>' . $stats['log_file_size_kb'] . ' KB active, ' . $retained_kb . ' KB retained</td></tr>';
+	$html .= '<tr><td><strong>Lines scanned in recent window:</strong></td><td>' . (int) ($stats['log_lines_scanned'] ?? 0) . '</td></tr>';
 	$tls_policy_label = (($device['tls_cipher_policy'] ?? 'default') === 'legacy_compatibility')
 		? 'Legacy TLS compatibility'
 		: 'gRPC defaults';
@@ -199,9 +203,12 @@ function gnmi_render_device_detail($device) {
 		$html .= gnmi_render_events_table($events);
 	}
 
-	// Section 3: Recent Errors
-	if (!empty($stats['recent_errors'])) {
-		$html .= '<h4>Recent Errors (from log file)</h4>';
+	// Section 3: Recent Errors. An empty window is not a claim that the device
+	// never failed; older lines may sit outside the scanned bytes.
+	$html .= '<h4>Recent Errors (from log file)</h4>';
+	if (empty($stats['recent_errors'])) {
+		$html .= '<p>No errors found in the recent log window</p>';
+	} else {
 		$html .= '<ul>';
 		foreach ($stats['recent_errors'] as $error) {
 			$html .= '<li style="color:red;">' . html_escape($error) . '</li>';

@@ -39,6 +39,9 @@ class LogAnalyzer:
         self.warnings = []
         self.storage_updates = []
         self.reconnect_attempts = []
+        self.summaries = []
+        self.restarts = []
+        self.coverage_partial = False
 
         # Statistics
         self.stats = {}
@@ -75,7 +78,7 @@ class LogAnalyzer:
         """Parse entire log file."""
         print(f"Parsing log file: {self.log_file}")
 
-        with open(self.log_file, 'r') as f:
+        with open(self.log_file, 'r', errors='replace') as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -92,6 +95,17 @@ class LogAnalyzer:
         """Categorize log entry by type."""
         message = entry['message']
         level = entry['level']
+
+        if '[truncated]' in message or 'Log sink dropped' in message:
+            self.coverage_partial = True
+        if 'Daemon starting' in message:
+            self.restarts.append(entry)
+
+        # Five-minute summaries are not per-write samples. Treating them as
+        # storage updates reports a false 300 second collection gap.
+        if 'Collection summary' in message:
+            self.summaries.append(entry)
+            return
 
         # Connection attempts
         if 'Connecting to' in message:
@@ -124,8 +138,8 @@ class LogAnalyzer:
                         'delay': delay
                     })
 
-        # Storage updates
-        elif 'Storage updated' in message:
+        # Per-write intervals are available from explicit DEBUG records only.
+        elif 'Storage updated' in message and level == 'DEBUG':
             # Parse storage update info
             match = re.search(r'samples: (\d+), writes: (\d+)', message)
             if match:
@@ -180,14 +194,32 @@ class LogAnalyzer:
         }
 
     def analyze_storage_updates(self) -> Dict:
-        """Analyze storage update patterns."""
-        if not self.storage_updates:
-            return {}
+        """Analyze storage update patterns.
 
-        # Calculate intervals between updates
+        Normal INFO logs carry collection summaries, not one line per write.
+        Interval statistics are reported only for DEBUG per-write records, and
+        a restart or counter reset starts a new interval.
+        """
+        coverage = 'partial' if self.coverage_partial else 'window'
+        if not self.storage_updates:
+            return {
+                'interval_stats_available': False,
+                'gaps_detected': 0,
+                'gap_durations': [],
+                'coverage': 'summary-only' if self.summaries and not self.coverage_partial else coverage,
+            }
+
+        # Calculate intervals between updates. A restart or a counter reset
+        # belongs to a new run and must not look like a collection gap.
         intervals = []
-        for i in range(1, len(self.storage_updates)):
-            delta = (self.storage_updates[i]['timestamp'] - self.storage_updates[i-1]['timestamp']).total_seconds()
+        for index in range(1, len(self.storage_updates)):
+            previous = self.storage_updates[index - 1]
+            current = self.storage_updates[index]
+            if current.get('writes', 0) < previous.get('writes', 0):
+                continue
+            if any(previous['timestamp'] < restart['timestamp'] <= current['timestamp'] for restart in self.restarts):
+                continue
+            delta = (current['timestamp'] - previous['timestamp']).total_seconds()
             intervals.append(delta)
 
         # Identify gaps (> 20 seconds)
@@ -199,7 +231,9 @@ class LogAnalyzer:
             'min_interval': min(intervals) if intervals else 0,
             'max_interval': max(intervals) if intervals else 0,
             'gaps_detected': len(gaps),
-            'gap_durations': gaps[:10]  # Top 10 gaps
+            'gap_durations': gaps[:10],  # Top 10 gaps
+            'interval_stats_available': True,
+            'coverage': coverage,
         }
 
     def analyze_errors(self) -> Dict:

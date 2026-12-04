@@ -8,7 +8,7 @@
 function plugin_gnmi_version() {
 	return array(
 		'name'        => 'gNMI Telemetry',
-		'version'     => '1.0.0-beta.3',
+		'version'     => '1.0.0-beta.4',
 		'longname'    => 'gNMI Telemetry Collection for Cacti',
 		'author'      => 'Jarred Masterson',
 		'homepage'    => 'https://github.com/Per-Forma/cacti-gnmi-plugin',
@@ -22,7 +22,7 @@ function plugin_gnmi_version() {
 function plugin_gnmi_config() {
 	return array(
 		'name' => 'gNMI Telemetry',
-		'version' => '1.0.0-beta.3',
+		'version' => '1.0.0-beta.4',
 		'author' => 'Jarred Masterson',
 		'homepage' => 'https://github.com/Per-Forma/cacti-gnmi-plugin',
 		'email' => 'jarred.masterson@gmail.com',
@@ -927,6 +927,7 @@ function gnmi_uninstall_stop_daemons($device_ids) {
 	$storage_dir = gnmi_get_storage_dir();
 	$logs_dir = function_exists('gnmi_get_logs_dir') ? gnmi_get_logs_dir() : $storage_dir;
 	$all_stopped = true;
+	require_once(__DIR__ . '/include/log_retention.php');
 
 	foreach ($device_ids as $device_id) {
 		if (!gnmi_stop_daemon($device_id)) {
@@ -939,8 +940,11 @@ function gnmi_uninstall_stop_daemons($device_ids) {
 			$storage_dir . '/device_' . $device_id . '.pid',
 			$storage_dir . '/device_' . $device_id . '_config.json',
 			$storage_dir . '/device_' . $device_id . '.json',
-			$logs_dir . '/device_' . $device_id . '.log',
 		);
+		if (!gnmi_remove_log_segments($logs_dir, $device_id, true)) {
+			$all_stopped = false;
+			cacti_log("gNMI Plugin: Failed to remove daemon log segments during uninstall: $device_id", false, 'INSTALL', POLLER_VERBOSITY_LOW);
+		}
 
 		foreach ($runtime_files as $runtime_file) {
 			if (file_exists($runtime_file) && !@unlink($runtime_file)) {

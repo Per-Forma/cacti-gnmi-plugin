@@ -23,6 +23,7 @@ import argparse
 import fcntl
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -122,10 +123,8 @@ class DaemonController:
         """Verify a PID belongs to this controller's exact device daemon."""
         if pid <= 1:
             return False
-        try:
-            cmdline = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
-            args = [part.decode(errors='replace') for part in cmdline if part]
-        except (OSError, IOError):
+        args = self._process_args(pid)
+        if not args:
             return False
 
         expected_script = os.path.realpath(str(self.daemon_script))
@@ -136,6 +135,60 @@ class DaemonController:
         except (ValueError, IndexError):
             device_matches = False
         return script_matches and device_matches
+
+    def _process_args(self, pid: int):
+        """Read a process command line. Linux uses /proc; other hosts use ps."""
+        proc_cmdline = Path('/proc') / str(pid) / 'cmdline'
+        try:
+            if proc_cmdline.exists():
+                parts = proc_cmdline.read_bytes().split(b'\0')
+                return [part.decode(errors='replace') for part in parts if part]
+        except (OSError, IOError):
+            return []
+        try:
+            output = subprocess.check_output(
+                ['ps', '-p', str(pid), '-o', 'args='],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            return []
+        return output.strip().split()
+
+    def _pending_path(self, device_id: int) -> Path:
+        return self.storage_dir / f".device_{device_id}.starting"
+
+    def _start_is_pending(self, device_id: int) -> bool:
+        """True when a child is still inside its startup deadline."""
+        try:
+            data = json.loads(self._pending_path(device_id).read_text())
+        except (OSError, json.JSONDecodeError, TypeError):
+            return False
+        try:
+            pid = int(data.get('pid') or 0)
+            deadline = float(data.get('deadline_epoch') or 0)
+        except (TypeError, ValueError):
+            return False
+        if pid <= 1 or deadline <= time.time():
+            return False
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+
+    def _write_pending(self, device_id: int, pid: int, deadline_epoch: float) -> None:
+        path = self._pending_path(device_id)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+        with os.fdopen(fd, 'w') as handle:
+            json.dump({'pid': pid, 'deadline_epoch': deadline_epoch}, handle)
+        chmod_private_file(path)
+
+    def _clear_pending(self, device_id: int) -> None:
+        try:
+            self._pending_path(device_id).unlink()
+        except OSError:
+            pass
 
     def is_running(self, device_id: int) -> bool:
         """
@@ -160,14 +213,18 @@ class DaemonController:
             return False
 
     def start(self, device_id: int, config: Optional[Dict[str, Any]] = None,
-              config_file: Optional[str] = None) -> bool:
+              config_file: Optional[str] = None, debug: bool = False) -> bool:
         """
         Start daemon for device.
+
+        The child owns its rotating log. This process only reads a bounded
+        startup pipe and does not append to device_<id>.log.
 
         Args:
             device_id: Device ID
             config: Configuration dict (will be written to temp file)
             config_file: Path to existing config file
+            debug: Forward DEBUG logging to the child
 
         Returns:
             bool: True if started successfully
@@ -175,6 +232,10 @@ class DaemonController:
         # Check if already running
         if self.is_running(device_id):
             print(f"Daemon already running for device {device_id}")
+            return True
+
+        if self._start_is_pending(device_id):
+            print(f"Daemon start already pending for device {device_id}")
             return True
 
         if not self.runtime_ready():
@@ -222,29 +283,29 @@ class DaemonController:
             str(self.daemon_script),
             '--device-id', str(device_id),
             '--config-file', str(config_file),
-            '--storage-dir', str(self.storage_dir)
+            '--storage-dir', str(self.storage_dir),
+            '--log-dir', str(self.log_dir),
         ]
+        if debug:
+            cmd.append('--debug')
 
-        # Log file for daemon output
-        log_file = self.get_log_file(device_id)
-
+        wrote_pending = False
+        process = None
         try:
-            # Start daemon as background process
-            fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o640)
-            with os.fdopen(fd, 'a') as log:
-                chmod_private_file(log_file)
-                process = subprocess.Popen(
-                    cmd,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    env=child_env,
-                    start_new_session=True  # Detach from parent
-                )
+            # The pipe is only for startup diagnostics. The child closes it
+            # after its own sink owns stdout and stderr.
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=child_env,
+                start_new_session=True  # Detach from parent
+            )
+            if isinstance(process.pid, int) and process.pid > 1:
+                self._write_pending(device_id, process.pid, time.time() + 10)
+                wrote_pending = True
 
-            # Give it a moment to start
-            time.sleep(0.5)
-
-            # Verify it's running
+            startup = self._read_startup_pipe(process, device_id, timeout=10)
             if self.is_running(device_id):
                 pid = self.read_pid(device_id)
                 print(
@@ -252,14 +313,80 @@ class DaemonController:
                     f"(PID: {pid}, TLS cipher policy: {tls_policy})"
                 )
                 return True
+
+            self._reap_child(process)
+            detail = startup.decode(errors='replace').strip().splitlines()
+            detail = " ".join(detail[-4:])[:1000]
+            print(f"Error: Daemon failed to start for device {device_id}", file=sys.stderr)
+            if detail:
+                print(f"Startup: {detail}", file=sys.stderr)
             else:
-                print(f"Error: Daemon failed to start for device {device_id}", file=sys.stderr)
-                print(f"Check log file: {log_file}", file=sys.stderr)
-                return False
+                print(f"Check log file: {self.get_log_file(device_id)}", file=sys.stderr)
+            return False
 
         except Exception as e:
+            if process is not None:
+                self._reap_child(process)
             print(f"Error starting daemon: {e}", file=sys.stderr)
             return False
+        finally:
+            if wrote_pending:
+                self._clear_pending(device_id)
+
+    def _read_startup_pipe(self, process, device_id: int, timeout: float) -> bytes:
+        """Keep at most 64 KiB of startup output, or fall back for test doubles."""
+        stream = getattr(process, 'stdout', None)
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            fd = None
+        if not isinstance(fd, int):
+            time.sleep(0.5)
+            return b''
+
+        deadline = time.monotonic() + timeout
+        kept = b''
+        while time.monotonic() < deadline:
+            if self.is_running(device_id):
+                break
+            if process.poll() is not None:
+                break
+            remaining = max(0, deadline - time.monotonic())
+            ready, _, _ = select.select([fd], [], [], min(0.2, remaining))
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 8192)
+            except OSError:
+                break
+            if not chunk:
+                break
+            kept = (kept + chunk)[-65536:]
+        return kept
+
+    def _reap_child(self, process) -> None:
+        """Stop a child that did not become ready. Do not signal an unrelated PID."""
+        if process is None or process.poll() is not None:
+            return
+        pid = process.pid
+        if not isinstance(pid, int) or pid <= 1:
+            return
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and process.poll() is None:
+            time.sleep(0.05)
+        if process.poll() is None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                return
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
 
     def stop(self, device_id: int, timeout: int = 10) -> bool:
         """
@@ -322,7 +449,7 @@ class DaemonController:
             return False
 
     def restart(self, device_id: int, config: Optional[Dict[str, Any]] = None,
-                config_file: Optional[str] = None) -> bool:
+                config_file: Optional[str] = None, debug: bool = False) -> bool:
         """
         Restart daemon for device.
 
@@ -342,7 +469,7 @@ class DaemonController:
                 return False
 
         # Start with new config
-        return self.start(device_id, config, config_file)
+        return self.start(device_id, config, config_file, debug=debug)
 
     def status(self, device_id: int, verbose: bool = False) -> Dict[str, Any]:
         """
@@ -439,6 +566,11 @@ def main():
         type=str,
         help='Configuration JSON file path'
     )
+    start_parser.add_argument(
+        '--debug',
+        action='store_true',
+        help='Forward DEBUG logging to the collector'
+    )
 
     # Stop command
     stop_parser = subparsers.add_parser(
@@ -468,6 +600,11 @@ def main():
         '--config-file',
         type=str,
         help='Configuration JSON file path'
+    )
+    restart_parser.add_argument(
+        '--debug',
+        action='store_true',
+        help='Forward DEBUG logging to the collector'
     )
 
     # Status command
@@ -517,7 +654,7 @@ def main():
                     print(f"Error parsing config JSON: {e}", file=sys.stderr)
                     sys.exit(1)
 
-            success = controller.start(args.device_id, config, config_file)
+            success = controller.start(args.device_id, config, config_file, debug=args.debug)
             sys.exit(0 if success else 1)
 
         elif args.command == 'stop':
@@ -535,7 +672,7 @@ def main():
                     print(f"Error parsing config JSON: {e}", file=sys.stderr)
                     sys.exit(1)
 
-            success = controller.restart(args.device_id, config, config_file)
+            success = controller.restart(args.device_id, config, config_file, debug=args.debug)
             sys.exit(0 if success else 1)
 
         elif args.command == 'status':

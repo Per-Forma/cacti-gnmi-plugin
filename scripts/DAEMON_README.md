@@ -140,7 +140,8 @@ Management script for daemon lifecycle operations. Used by Cacti poller hook.
 │   ├── device_2.json          # Metric data for device 2
 │   └── ...
 ├── logs/
-│   └── device_1.log           # Log file for device 1
+│   ├── device_1.log           # Active log, at most 5 MiB
+│   └── device_1.log.1         # Newest archive; .log.2 through .log.5 follow
 └── certs/
     └── ...                    # Operator-installed TLS material
 ```
@@ -271,8 +272,8 @@ function plugin_gnmi_poller_bottom() {
 
 **Check:**
 ```bash
-# View daemon log
-tail -f <cacti_root>/plugins/gnmi/runtime/logs/device_1.log
+# Follow the active log across rotation. tail -f stays on the old inode.
+tail -F <cacti_root>/plugins/gnmi/runtime/logs/device_1.log
 
 # Check if port is accessible
 telnet <host> 57400

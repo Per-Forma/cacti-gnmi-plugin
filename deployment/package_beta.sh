@@ -122,7 +122,7 @@ cp "$SOURCE_ROOT/CONTRIBUTING.md" "$PACKAGE_DIR/gnmi/"
 mkdir -p "$PACKAGE_DIR/gnmi/scripts/gnmi_collector"
 for script_item in \
 	DAEMON_README.md README.md __init__.py analyze_daemon_logs.py \
-	check_data_continuity.py gnmi_connection_test.py gnmi_daemon.py \
+	check_data_continuity.py gnmi_connection_test.py 	gnmi_daemon.py gnmi_log_sink.py \
 	gnmi_daemon_ctl.py gnmi_daemon_monitor.py gnmi_poller_bridge.py \
 	gnmi_runtime.py gnmi_tls.py gnmi_database_config.php requirements.txt requirements-installed.txt; do
 	cp "$PLUGIN_DIR/scripts/$script_item" "$PACKAGE_DIR/gnmi/scripts/"

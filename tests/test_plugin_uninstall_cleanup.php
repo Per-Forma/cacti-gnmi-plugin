@@ -32,7 +32,11 @@ foreach (array(7, 8) as $device_id) {
 	file_put_contents($storage_dir . "/device_{$device_id}_config.json", '{}');
 	file_put_contents($storage_dir . "/device_{$device_id}.json", '{}');
 	file_put_contents($logs_dir . "/device_{$device_id}.log", 'test');
+	for ($segment = 1; $segment <= 5; $segment++) {
+		file_put_contents($logs_dir . "/device_{$device_id}.log.$segment", 'archive');
+	}
 }
+file_put_contents($logs_dir . '/notes.log', 'unrelated');
 
 function db_table_exists($table) {
 	return in_array($table, array(
@@ -239,7 +243,11 @@ foreach (array(7, 8) as $device_id) {
 	test_assert(!file_exists($storage_dir . "/device_{$device_id}_config.json"), 'config file must be removed');
 	test_assert(!file_exists($storage_dir . "/device_{$device_id}.json"), 'storage JSON must be removed');
 	test_assert(!file_exists($logs_dir . "/device_{$device_id}.log"), 'daemon log must be removed');
+	for ($segment = 1; $segment <= 5; $segment++) {
+		test_assert(!file_exists($logs_dir . "/device_{$device_id}.log.$segment"), 'rotated daemon log must be removed');
+	}
 }
+test_assert(file_exists($logs_dir . '/notes.log'), 'unrelated logs must be preserved');
 
 foreach (array_reverse($rrd_files) as $rrd_file) {
 	@unlink($rrd_file);
