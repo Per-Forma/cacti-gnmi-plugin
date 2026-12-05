@@ -1,5 +1,5 @@
 cffi==2.1.1
-cryptography==50.0.2
+cryptography==51.0.0
 dictdiffer==0.10.0
 grpcio==1.85.1
 protobuf==7.36.2
