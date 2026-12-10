@@ -24,12 +24,12 @@ gNMI Device (5s) → Daemon (buffer) → JSON Storage (10s) → Poller Bridge �
 ### Key Features
 
 - **Persistent Subscriptions:** Maintains 24/7 connection to gNMI device
-- **Sample Buffering:** Collects samples every 5 seconds, buffers 2 samples
-- **10-Second Writes:** Writes to JSON storage every 10 seconds (Cacti poll aligned)
+- **Sample Buffering:** Collects samples every 5 seconds. The buffer holds `ceil((poller_interval * 1.5) / sample_interval)` samples per instance, clamped to 4–120.
+- **10-Second Writes:** Writes to JSON storage every 10 seconds. This interval is independent of the Cacti poller interval.
 - **Exponential Backoff:** Auto-reconnect with 1s, 2s, 4s, 8s... max 60s delays
 - **Health Monitoring:** PID files and health check for poller hook
 - **Graceful Shutdown:** Handles SIGTERM/SIGINT, flushes buffers
-- **Config Reload:** Detects changes to the generated per-device configuration
+- **Config changes:** The daemon does not reload configuration in place. The Cacti poller writes a new config file and restarts the collector.
 
 ---
 
@@ -71,7 +71,7 @@ The core daemon process that manages gNMI subscriptions.
   "password": "replace-with-test-password",
   "use_tls": true,
   "insecure": false,
-  "skip_verify": true,
+  "skip_verify": false,
   "tls_cipher_policy": "default",
   "compatibility_mode": "standard",
   "encoding": "JSON_IETF",
@@ -228,41 +228,13 @@ watch -n 1 cat /tmp/gnmi_test/device_999.json
 
 ## Integration with Cacti
 
-### Poller hook usage
+### Poller hook
 
-The Cacti poller hook uses the control script to maintain enabled devices.
-The following is a simplified illustration; the shipped implementation also
-applies locking, path resolution, configuration generation, and error handling:
-
-```php
-function plugin_gnmi_poller_bottom() {
-    // Get all enabled devices
-    $devices = db_fetch_assoc("SELECT * FROM plugin_gnmi_devices WHERE enabled=1");
-
-    foreach ($devices as $device) {
-        $device_id = $device['id'];
-
-        // Check daemon health
-        $health_cmd = escapeshellcmd("/path/to/gnmi_daemon_ctl.py health --device-id $device_id");
-        $health_json = shell_exec($health_cmd);
-        $health = json_decode($health_json, true);
-
-        // Start if not running
-        if (!$health['running']) {
-            $config_json = json_encode([
-                'host' => $device['host'],
-                'port' => $device['port'],
-                'username' => $device['username'],
-                'password' => $device['password'],
-                'tls_skip_verify' => $device['tls_skip_verify']
-            ]);
-
-            $start_cmd = escapeshellcmd("/path/to/gnmi_daemon_ctl.py start --device-id $device_id --config " . escapeshellarg($config_json));
-            shell_exec($start_cmd);
-        }
-    }
-}
-```
+`gnmi_poller_bottom()` in `setup.php` is the shipped poller hook. It calls
+`gnmi_manage_daemons()` in `include/functions.php`, which builds the per-device
+configuration and starts or restarts the collector through `gnmi_daemon_ctl.py`.
+Use that implementation. A copied sample can name the wrong columns and place
+the device password in a shell command.
 
 ---
 
@@ -339,7 +311,7 @@ device count before broader testing.
 - ⚠️ JSON storage readable by Cacti user
 
 **Mitigations:**
-- Secure file permissions (600 for configs, 644 for storage)
+- Runtime directories `0750`, ordinary runtime files (config JSON and storage JSON) `0640`, private keys `0600`. Do not chmod storage to `644`.
 - Network isolation (gNMI devices on management network)
 - Restrict daemon user permissions
 

@@ -7,8 +7,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.4] - 2026-12-10
+
 ### Fixed
 
+- Correct the packaged daemon permission guidance and point the manual test plan at the archive install.
+- Correct the packaged daemon note so its buffer bounds, collector restart behavior, and sample TLS setting match the collector.
 - Bound each collector log to 30 MiB. Routine telemetry is no longer logged at INFO, and the dashboard reads a fixed recent window instead of the whole file.
 - Keep a paused gNMI device on the status dashboard with health **Paused**.
   Daemon state and data age stay factual, and Restart stays hidden until
@@ -96,7 +100,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - Explicit Ciena SAOS 10 compatibility mode.
 - Automated Python, PHP, lifecycle, and integration test suites.
 
-[Unreleased]: https://github.com/Per-Forma/cacti-gnmi-plugin/compare/v1.0.0-beta.3...HEAD
+[Unreleased]: https://github.com/Per-Forma/cacti-gnmi-plugin/compare/v1.0.0-beta.4...HEAD
+[1.0.0-beta.4]: https://github.com/Per-Forma/cacti-gnmi-plugin/compare/v1.0.0-beta.3...v1.0.0-beta.4
 [1.0.0-beta.3]: https://github.com/Per-Forma/cacti-gnmi-plugin/compare/v1.0.0-beta.2...v1.0.0-beta.3
 [1.0.0-beta.2]: https://github.com/Per-Forma/cacti-gnmi-plugin/compare/v1.0.0-beta.1...v1.0.0-beta.2
 [1.0.0-beta.1]: https://github.com/Per-Forma/cacti-gnmi-plugin/releases/tag/v1.0.0-beta.1
