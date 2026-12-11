@@ -172,7 +172,7 @@ class PublicDocumentationTests(unittest.TestCase):
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         # partition() returns (before, separator, after). The version body is after.
         unreleased, _heading, released = changelog.partition(
-            "## [1.0.0-beta.4] - 2026-12-10"
+            "## [1.0.0-beta.4] - 2026-12-11"
         )
         self.assertIn("## [Unreleased]", unreleased)
         self.assertNotIn("Bound each collector log to 30 MiB", unreleased)
