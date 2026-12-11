@@ -1,8 +1,7 @@
 # gNMI Plugin — Manual Test Plan
 
 A manual validation checklist for the gNMI Telemetry plugin, covering typical
-user flows and error scenarios. Run it after a fresh install, after an upgrade,
-or before a release.
+user flows and error scenarios. Run it after a fresh install or before a release.
 
 > **Public-beta scope:** Run this plan against a clean test Cacti environment.
 > Do not use this beta to upgrade an existing private or development plugin
@@ -29,7 +28,7 @@ defined by this test plan.
 
 | # | Step | Expected result |
 |---|------|-----------------|
-| 1.1 | Deploy with `deploy_plugin.sh`, install + enable in Plugin Management | Plugin installs without PHP errors; tables created; appears under Console → Plugins |
+| 1.1 | Install from a verified release archive into an empty plugin directory, following `docs/install.md`, then install and enable the plugin in Plugin Management | Plugin installs without PHP errors; tables created; appears under Console → Plugins |
 | 1.2 | With a system dependency missing (e.g. uninstall `librrd-dev`), load a plugin page | Banner shows the missing dependency + remediation command; `settings.gnmi_req_*` flag = `1` |
 | 1.3 | Install the missing dependency, refresh the page | Banner clears; corresponding `gnmi_req_*` flag = `0` |
 | 1.4 | Verify venv | `venv/bin/python3 -c "import rrdtool, pygnmi, pymysql; print('OK')"` prints `OK` |

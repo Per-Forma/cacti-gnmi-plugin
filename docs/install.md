@@ -34,9 +34,8 @@ setting affecting all devices and plugins.
 
 Download the archive and matching `.sha256` from the
 [official releases](https://github.com/Per-Forma/cacti-gnmi-plugin/releases).
-Choose the published version; the example below uses beta.3. These instructions
-also describe the next candidate; an existing published download does not
-acquire later fixes. A `-dirty` archive is a development test artifact, never a
+Choose the published version; the example below uses beta.4. An existing
+published download does not acquire later fixes. A `-dirty` archive is a development test artifact, never a
 release. Checksums detect byte changes relative to the downloaded record; obtain
 both files from the trusted release source.
 
@@ -45,7 +44,7 @@ Run as an ordinary shell user in the download directory. GNU tar and GNU
 outer checksum, but perform installation and build the venv on the Linux host.
 
 ```bash
-GNMI_RELEASE_VERSION=1.0.0-beta.3
+GNMI_RELEASE_VERSION=1.0.0-beta.4
 ```
 
 <!-- install-guide:verify -->
@@ -80,7 +79,7 @@ For example, use `sudo -i`, then set these variables in that root shell. Set
 another host, transfer and repeat verification on this host first.
 
 ```bash
-GNMI_PACKAGE_DIR=/replace/with/verified/staging/cacti-gnmi-plugin-1.0.0-beta.3
+GNMI_PACKAGE_DIR=/replace/with/verified/staging/cacti-gnmi-plugin-1.0.0-beta.4
 GNMI_PLUGIN_DIR=/var/www/html/cacti/plugins/gnmi
 GNMI_SERVICE_USER=www-data
 GNMI_SERVICE_GROUP=www-data
