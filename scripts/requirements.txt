@@ -20,7 +20,7 @@ grpcio==1.85.1
 protobuf==7.36.2
 
 # Utilities
-pyyaml==6.0.3
+pyyaml==6.0.4
 
 # Database access for bridge script
 pymysql==1.2.3
