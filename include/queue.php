@@ -95,6 +95,30 @@ function gnmi_queue_allocation($streams, $hours, $sample) {
 	return 8388608 + (int)ceil(($hours * 3600 + 600) / max(1, $sample)) * $streams * 320;
 }
 
+/** Count each allocated queue only once when checking the shared disk.
+ * Exclude unrelated paths, links and the unused part of a sparse file.
+ */
+function gnmi_queue_space_available($storage, $free, $reservations) {
+	if ($free === false || !is_array($reservations)) return false;
+	$available = (int)$free - 16777216;
+	foreach ($reservations as $row) {
+		$bytes = (int)$row['queue_bytes'];
+		if ($bytes <= 0) continue;
+		$allocated = 0;
+		foreach (['', '-wal', '-shm'] as $suffix) {
+			$path = $storage.'/device_'.(int)$row['id'].'.sqlite3'.$suffix;
+			clearstatcache(true, $path);
+			$stat = @lstat($path);
+			if ($stat && ($stat['mode'] & 0170000) === 0100000 && $stat['nlink'] === 1) {
+				$allocated += min($stat['size'], max(0, $stat['blocks']) * 512);
+			}
+		}
+		$available -= max(0, $bytes - $allocated);
+		if ($available < 0) return false;
+	}
+	return $available >= 0;
+}
+
 /** Reserve before startup, serializing independent requests on the local Cacti DB. */
 function gnmi_queue_reserve($device, $streams, $hours) {
 	$sample = (int)$device['collection_interval'];
@@ -111,8 +135,15 @@ function gnmi_queue_reserve($device, $streams, $hours) {
 		$current = db_fetch_cell_prepared('SELECT queue_bytes FROM plugin_gnmi_devices WHERE id=?', [$device['id']]);
 		$used = db_fetch_cell('SELECT COALESCE(SUM(queue_bytes),0) FROM plugin_gnmi_devices');
 		$bytes = max((int)$current, $bytes);
-		if (!is_numeric($used) || !is_numeric($current) || $used - $current + $bytes > $budget
-			|| ($bytes > $current && @disk_free_space(gnmi_get_storage_dir()) < $bytes - $current + 16777216)) {
+		$fits = true;
+		if ($bytes > $current) {
+			$storage = gnmi_get_storage_dir();
+			$reservations = db_fetch_assoc_prepared(
+				'SELECT id, IF(id=?, ?, queue_bytes) AS queue_bytes FROM plugin_gnmi_devices',
+				[$device['id'], $bytes]);
+			$fits = !empty($reservations) && gnmi_queue_space_available($storage, @disk_free_space($storage), $reservations);
+		}
+		if (!$fits || !is_numeric($used) || !is_numeric($current) || $used - $current + $bytes > $budget) {
 			cacti_log('gNMI queue reservation failed for device ' . (int)$device['id'], false, 'PLUGIN');
 			return false;
 		}

@@ -10,7 +10,10 @@ The standalone legacy bridge tests are regression controls only.
 
 On a disposable clone, use `python tests/integration/queue_benchmark.py --devices 30 --interfaces 48`
 for a synthetic component benchmark. Repeat with 24 interfaces and five-second
-samples. Record file creation separately from steady-state writes. Test the full
+samples. Add `--bridge` to include PHP dispatch, cursor persistence and worker
+startup. That benchmark times a complete pass, even across the 30-second hook
+target. It excludes Cacti queries and collector management. Record file creation
+separately from steady-state writes. Test the full
 scheduler with 30 live sessions, a six-hour outage, six hours of catch-up and
 a 72-hour soak. Require no unaccounted inputs or impact on unrelated polling.
 See [queue operations](queue.md) before starting.

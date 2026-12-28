@@ -72,7 +72,10 @@ reserved when shortening coverage. This estimate needs verification on your
 filesystem. Include disk space for RRDs, sidecars and other services.
 For 30 devices with 24 or 48 interfaces and eight fields each, benchmark
 5,760 and 11,520 sources. The larger load at 5 seconds needs about 15.5 GiB
-of queue allocation. These are sizing examples only.
+of queue allocation. These are sizing examples only. At reservation time
+the plugin checks the remaining disk requirements of all devices together
+and leaves 16 MiB for recovery. Other processes can still use that space.
+The budget caps allocations. It does not preallocate disk space.
 
 The daemon commits a notification to the local queue before it counts as
 accepted. It can continue through a Cacti outage under its last binding.

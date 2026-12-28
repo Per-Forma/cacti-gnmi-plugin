@@ -374,3 +374,30 @@ def test_damaged_source_does_not_block_healthy_partner(tmp_path):
     assert q.summary()['pending']==61
     assert first.read_text()=='retain this file'
     q.close()
+
+
+@pytest.mark.parametrize('step,hours', product(STEPS, (6,12,24)))
+def test_archive_rotation(tmp_path, step, hours):
+    """Compare high-resolution rotation and every coarser archive after 24 hours."""
+    q, req = fixture(tmp_path, step=step, rate=step)
+    source = req['sources'][0]
+    windows = {step: hours*3600, 60: 86400, 600: 604800, 3600: 2678400}
+    source['archives'] = [[width//step, length//width] for width, length in windows.items()]
+    indices = list(range(86400//step + 32))
+    for i in indices:
+        feed(q, i, step)
+    while q.summary()['pending']:
+        assert worker.run(req)['results'][0][2] in ('written', 'more')
+    assert q.summary()['sources'][0]['confirmed'] == len(indices)
+    reference(tmp_path, source, step, indices)
+    info = rrdtool.info(source['path'])
+    assert len([key for key in info if key.endswith('].cf')]) == 2*len(windows)
+    for index, (width, length) in enumerate(windows.items()):
+        for position in (index, index + len(windows)):
+            assert info[f'rra[{position}].pdp_per_row'] == width//step
+            assert info[f'rra[{position}].rows'] == length//width
+        end = BASE + indices[-1]*step
+        for cf in ('AVERAGE', 'MAX'):
+            args = (cf, '--start', str(end-length-width), '--end', str(end), '--resolution', str(width))
+            assert rrdtool.fetch(source['path'], *args) == rrdtool.fetch(str(tmp_path/'control.rrd'), *args)
+    q.close()

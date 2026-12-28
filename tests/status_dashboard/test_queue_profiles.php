@@ -40,3 +40,10 @@ foreach (['generation'=>'foreign','step'=>15,'timestamp_mode'=>'receipt','instan
 $report['age']=20;
 verify_queue_control(!gnmi_queue_review_groups($report,[2=>$binding]),'Reject stale report');
 echo "PASS: queue profile layouts, sizing and scoped approval conditions\n";
+$per_device = gnmi_queue_allocation(384,6,5);
+$allocations = [['id'=>1,'queue_bytes'=>$per_device],['id'=>2,'queue_bytes'=>$per_device]];
+$storage = sys_get_temp_dir().'/gnmi-no-files-'.bin2hex(random_bytes(12));
+verify_queue_control(!gnmi_queue_space_available($storage,false,$allocations),'Fail closed on unavailable disk');
+verify_queue_control(!gnmi_queue_space_available($storage,$per_device*2,$allocations),'Preserve recovery space');
+verify_queue_control(!gnmi_queue_space_available($storage,$per_device+16777216,$allocations),'Do not double-book free disk');
+verify_queue_control(gnmi_queue_space_available($storage,$per_device*2+16777216,$allocations),'Both devices fit with reserve');

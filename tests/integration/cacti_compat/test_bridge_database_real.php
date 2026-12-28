@@ -8,6 +8,11 @@ require './plugins/gnmi/include/subscription_functions.php';
 function require_bridge($ok,$why){if(!$ok)throw new RuntimeException($why);}
 // The runner uses a labeled fresh package installation. Refuse populated plugin databases.
 require_bridge((int)db_fetch_cell('SELECT COUNT(*) FROM plugin_gnmi_devices')===0,'Requires a fresh disposable plugin database');
+$route = getenv('GNMI_FIXTURE_ROUTE');
+if (in_array($route, ['tls','socket'], true)) {
+ $config['rra_path'] .= '/fixture-'.$route;
+ require_bridge(mkdir($config['rra_path'],0750), 'Fresh transport fixture RRD directory');
+}
 $original_interval = db_fetch_cell("SELECT value FROM settings WHERE name='poller_interval'");
 db_execute("REPLACE INTO settings(name,value) VALUES('poller_interval','10')");
 $devices=[];$sources=[];$hosts=[];$epoch=(int)(floor(time()/10)*10)-20;

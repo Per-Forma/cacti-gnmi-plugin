@@ -5,9 +5,11 @@ RRDs. Avoid extrapolating desktop timings to the scheduled PHP hook.
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -17,7 +19,23 @@ from gnmi_queue import DeviceQueue, NS
 import gnmi_queue_delivery as worker
 
 
-def benchmark(root, devices, interfaces, sample, split, periods):
+def drain(requests, bridge):
+    if bridge:
+        php = Path(__file__).with_name('queue_benchmark_bridge.php')
+        reply = subprocess.run(['php', str(php), sys.executable], input=json.dumps(requests),
+                               text=True, stdout=subprocess.PIPE, check=True,
+                               env=dict(os.environ, GNMI_BENCHMARK='disposable'))
+        if reply.stdout.strip() != 'complete':
+            raise RuntimeError('Incomplete PHP run')
+        return
+    for req in requests:
+        req['deadline'] = time.monotonic()+60
+        result = worker.run(req)['results']
+        if len(result)!=len(req['sources']) or not all(r[2]=='written' for r in result):
+            raise RuntimeError(f'Delivery failed at device {req["device_id"]}')
+
+
+def benchmark(root, devices, interfaces, sample, split, periods, bridge):
     streams = devices * interfaces * 8
     if min(devices,interfaces) <= 0:
         raise ValueError("Use positive workload sizes")
@@ -67,11 +85,7 @@ def benchmark(root, devices, interfaces, sample, split, periods):
             q.close()
     ingest = time.monotonic()-start
     start = time.monotonic()
-    for req in requests:
-        req['deadline'] = time.monotonic()+60
-        result = worker.run(req)['results']
-        if len(result)!=len(req['sources']) or not all(r[2]=='written' for r in result):
-            raise RuntimeError(f'Delivery failed at device {req["device_id"]}')
+    drain(requests, bridge)
     elapsed = time.monotonic()-start
     for config, fields in collectors:
         q = DeviceQueue(root, config)
@@ -86,11 +100,7 @@ def benchmark(root, devices, interfaces, sample, split, periods):
         finally:
             q.close()
     steady_start = time.monotonic()
-    for req in requests:
-        req['deadline'] = time.monotonic()+60
-        result = worker.run(req)['results']
-        if len(result)!=len(req['sources']) or not all(r[2]=='written' for r in result):
-            raise RuntimeError(f'Steady delivery failed at device {req["device_id"]}')
+    drain(requests, bridge)
     steady = time.monotonic() - steady_start
     for config, _ in collectors:
         q = DeviceQueue(root, config)
@@ -105,7 +115,7 @@ def benchmark(root, devices, interfaces, sample, split, periods):
                           steady_seconds=round(steady,3), queue_bytes=queue_bytes,
                           rrd_bytes=sum(f.stat().st_size for f in root.glob('*/*.rrd')),
                           intake_seconds=round(ingest,3), create_and_replay_seconds=round(elapsed,3),
-                          workers=len(requests), includes_php_or_process_launch=False)))
+                          workers=len(requests), includes_php_or_process_launch=bridge)))
 
 
 if __name__ == '__main__':
@@ -115,6 +125,8 @@ if __name__ == '__main__':
     parser.add_argument('--sample',type=int,choices=[5,10],default=10)
     parser.add_argument('--split',action='store_true')
     parser.add_argument('--periods',type=int,choices=range(31,513),default=31)
+    parser.add_argument('--bridge',action='store_true',
+                        help='Include the PHP dispatcher, durable cursor and worker launches')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
         benchmark(Path(temp).resolve(), **vars(args))

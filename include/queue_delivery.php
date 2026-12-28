@@ -77,7 +77,7 @@ function gnmi_queue_batch($device, $page, $target) {
 		}, $page))
 	];
 	$payload = json_encode($request, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-	$child = gnmi_run_bridge([gnmi_get_python_binary(), __DIR__.'/../scripts/gnmi_queue_delivery.py'], $payload, $target);
+	$child = gnmi_run_bridge([gnmi_get_python_binary(), __DIR__.'/../scripts/gnmi_queue_delivery.py'], $payload, $target, 1048576);
 	$reply = json_decode($child['stdout'], true);
 	foreach (['version','installation_id','collector_id','device_id'] as $key) {
 		if ($child['category'] !== null || ($reply[$key] ?? null) !== $request[$key]) return [];
@@ -92,6 +92,36 @@ function gnmi_queue_batch($device, $page, $target) {
 		$results[$row[0]] = $row[2];
 	}
 	return $results;
+}
+
+/**
+ * Finish a worker's unprocessed suffix before moving on. Its five-second
+ * deadline can expire well before the shared hook deadline. A failed call
+ * rotates past that page for this pass only. Queue confirmation is separate.
+ */
+function gnmi_queue_drain_device($device, $remaining, $storage, $target, $status) {
+	$id = (int)$device['id'];
+	for ($offset = 0; $offset < count($remaining);) {
+		if (gnmi_bridge_now() >= $target-.3) return 'deferred';
+		$page = array_slice($remaining, $offset, 96, true);
+		$results = gnmi_queue_batch($device, $page, $target);
+		if (!$results) {
+			$status = 'error';
+			gnmi_bridge_cursor_write($storage, [$id, array_key_last($page)]);
+			cacti_log("gNMI delivery deferred for device $id. Check queue ownership and service health.", false, 'POLLER');
+			$offset += count($page);
+			continue;
+		}
+		foreach ($results as $ds => $outcome) {
+			if (is_int($outcome)) gnmi_queue_first_heartbeat($page[$ds], $outcome);
+			if ($status === 'success' && !in_array($outcome, ['written','idle','waiting'], true)) {
+				$status = 'partial';
+			}
+		}
+		gnmi_bridge_cursor_write($storage, [$id, array_key_last($results)]);
+		$offset += count($results);
+	}
+	return $status;
 }
 
 /** A bounded page per source, oldest first. Resume across devices at the durable cursor. */
@@ -117,29 +147,12 @@ function gnmi_collect_queue(float $target) {
 				WHERE s.device_id=? AND s.enabled=1 AND m.enabled=1', [$id]);
 			if ($expected > count($bindings)) $status = 'partial';
 			$remaining = array_filter($bindings, fn($b)=>$id !== $cursor[0] || $b['id'] > $cursor[1]);
-			foreach (array_chunk($remaining, 96, true) as $page) {
-				if (gnmi_bridge_now() >= $target-.3) {
-					db_execute_prepared("UPDATE plugin_gnmi_devices SET last_poll_status='partial' WHERE id=?", [$id]);
-					return false;
-				}
-				$results = gnmi_queue_batch($device, $page, $target);
-				if (!$results) {
-					$status = 'error';
-					$success = false;
-					gnmi_bridge_cursor_write($storage, [$id, array_key_last($page)]);
-					cacti_log("gNMI delivery deferred for device $id. Check queue ownership and service health.", false, 'POLLER');
-					break;
-				}
-				foreach ($results as $ds => $outcome) {
-					if (is_int($outcome)) gnmi_queue_first_heartbeat($page[$ds], $outcome);
-					if (!in_array($outcome, ['written','idle','waiting'], true)) $status = 'partial';
-				}
-				gnmi_bridge_cursor_write($storage, [$id, array_key_last($results)]);
-				if (count($results) !== count($page)) {
-					$status = 'partial';
-					break;
-				}
+			$status = gnmi_queue_drain_device($device, $remaining, $storage, $target, $status);
+			if ($status === 'deferred') {
+				db_execute_prepared("UPDATE plugin_gnmi_devices SET last_poll_status='partial' WHERE id=?", [$id]);
+				return false;
 			}
+			if ($status === 'error') $success = false;
 			if ($remaining || !$bindings) {
 				db_execute_prepared('UPDATE plugin_gnmi_devices SET last_poll_status=?,last_poll_time=IF(?=1,NOW(),last_poll_time) WHERE id=?', [$status,(int)($status==='success'),$id]);
 			}

@@ -24,6 +24,7 @@ else:
 
 PAGE_SIZE = 512
 MAX_SOURCES = 160
+MAX_REQUEST = 1024 * 1024
 
 
 class Hold(Exception):
@@ -294,8 +295,8 @@ def run(request):
 
 def main():
     try:
-        data = sys.stdin.buffer.read(65537)
-        require(len(data) <= 65536, 'request')
+        data = sys.stdin.buffer.read(MAX_REQUEST + 1)
+        require(len(data) <= MAX_REQUEST, 'request')
         print(json.dumps(run(json.loads(data)), separators=(',', ':')))
     except Exception:
         print('GNMI_BRIDGE_ERROR execution execution', file=sys.stderr)

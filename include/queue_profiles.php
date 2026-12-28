@@ -25,9 +25,10 @@ function gnmi_check_settings(array $values) {
 		return 'Could not verify existing queue allocations.';
 	}
 	$needed = 0;
-	foreach ($devices as $device) {
+	foreach ($devices as $index => $device) {
 		$allocation = gnmi_queue_allocation((int)$device['streams'], (int)$values['gnmi_queue_hours'], (int)$device['collection_interval']);
-		$needed += max($allocation, (int)$device['queue_bytes']);
+		$devices[$index]['queue_bytes'] = max($allocation, (int)$device['queue_bytes']);
+		$needed += $devices[$index]['queue_bytes'];
 	}
 	$budget = (int)$values['gnmi_queue_budget_mib'] * 1048576;
 	if ($needed > $budget) {
@@ -36,14 +37,8 @@ function gnmi_check_settings(array $values) {
 	// Account for space already occupied by protected device queues.
 	$storage = gnmi_get_storage_dir();
 	$free = @disk_free_space($storage);
-	$occupied = 0;
-	foreach (glob($storage . '/*.sqlite*') ?: [] as $file) {
-		if (!is_link($file) && is_file($file)) {
-			$occupied += (int)@filesize($file);
-		}
-	}
-	if ($free === false || $budget > $free + $occupied) {
-		return 'The selected site budget exceeds available queue storage.';
+	if (!gnmi_queue_space_available($storage, $free, $devices)) {
+		return 'The selected queue coverage exceeds available disk space after reserving 16 MiB for recovery.';
 	}
 	return null;
 }
