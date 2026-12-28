@@ -305,34 +305,23 @@ permissions. Verify using a restricted operator, not an all-permissions account.
 In **Console → Configuration → Devices**, enable gNMI on a test device, enter
 its hostname, port, least-privilege device credentials and TLS settings, and save.
 Add an **enabled subscription and metric** using the
-[user guide](user_guide.md). Wait for scheduled polling to start the daemon and
-create its data source/graph. Provision gNMI CA/client files manually in protected
-`runtime/certs`; Cacti **database** TLS files follow Cacti configuration separately
-and must be readable by the bridge UID. Do not change external private-key
-ownership automatically. See [database settings](bridge_database.md).
+[user guide](user_guide.md). Provision one data source per metric or enable
+automatic creation. Wait for scheduled polling to start the daemon.
+Provision gNMI CA/client files manually in protected `runtime/certs`.
 
-The gNMI device ID is shown in the plugin's device/dashboard links. Obtain the
-Cacti `local_data_id` from the corresponding Data Sources edit link (`id=`).
-Replace both example IDs below. Run with the actual service UID and the venv:
-
-```bash
-# Docker host shell; for a Linux host, use runuser -u "$GNMI_SERVICE_USER" -- COMMAND.
-docker exec -u "$GNMI_SERVICE_USER" "$GNMI_CONTAINER" "$GNMI_PLUGIN_DIR/venv/bin/python3" \
-  "$GNMI_PLUGIN_DIR/scripts/gnmi_daemon_ctl.py" health --device-id 1
-docker exec -u "$GNMI_SERVICE_USER" "$GNMI_CONTAINER" "$GNMI_PLUGIN_DIR/venv/bin/python3" \
-  "$GNMI_PLUGIN_DIR/scripts/gnmi_poller_bridge.py" --device-id 1 --local-data-id 6
-```
-
-Require a connected daemon, fresh storage timestamps, numeric bridge output for
-the chosen data source, **updated RRD samples and a populated graph**. Health
-alone is insufficient. Inspect freshness without dumping daemon config JSON or
-credentials into evidence. After a permitted restart and a controlled connection
-interruption, verify reconnection and graph recovery. Record archive/source SHA,
-versions, service identity, ownership and sanitized results.
+Open **gNMI Status → Details**. Check the device clock, measured interval,
+queue budget and actual graph step. Allow at least 30 intervals for
+qualification, then allow another sample interval for reordering and a poll
+for delivery. Review slower measurements with an authorized administrator.
+Verify advancing confirmed timestamps and numeric rates in the graph.
+Test one missed poll on a clone and compare the recovered values against a
+known input trace. Never include daemon configuration files in evidence.
+See [queue operations](queue.md) for troubleshooting and recovery.
 
 ## 7. Disable, uninstall and replace files
 
-From Plugin Management, **Disable**, confirm collectors stopped, then
+First drain and reconcile every pending or quarantined measurement. Preserve a
+consistent backup. From Plugin Management, **Disable**, confirm collectors stopped, then
 **Uninstall**. Lock/stop failures must be resolved before continuing. Uninstall
 removes plugin schema/metadata and selected per-device runtime files; historical
 RRDs remain. Root-owned code and venv also remain: physical removal/replacement is

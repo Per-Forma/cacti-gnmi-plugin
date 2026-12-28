@@ -75,9 +75,29 @@ PY;
 		check_queue(strpos($info, 'rra[0].rows = '.intdiv(86400,$source['step']))!==false, 'Archive size');
 		check_queue((int)db_fetch_cell_prepared('SELECT COUNT(*) FROM poller_item WHERE local_data_id=?',[$source['id']])===0,'Exclusive writer');
 	}
+	// Change defaults with provisioned sources. A new partner must reuse
+	// the pinned profile, while a new subscription uses the current default.
+	gnmi_set_setting_value('gnmi_graph_step', 15);
+	gnmi_set_setting_value('gnmi_graph_hours', 6);
+	foreach ($fixtures as [$id,$source,$epoch]) {
+		$partner = gnmi_add_metric_to_subscription($source['subscription_id'],'out-octets','COUNTER');
+		$ds = gnmi_create_data_source_for_metric($partner);
+		$bindings = gnmi_queue_bindings($id);
+		check_queue($bindings[$ds]['step']===$source['step'] && $bindings[$ds]['hours']===24, 'Pinned partner');
+		check_queue($bindings[$source['id']]['generation']===$source['generation'], 'Stable generation');
+		$sub = gnmi_create_subscription($id, '/interface[name=ettp-40]', 'ettp-40',
+			['auto_create_datasources'=>1, 'auto_create_graphs'=>0]);
+		$metric = gnmi_add_metric_to_subscription($sub, 'in-octets', 'COUNTER');
+		gnmi_auto_create_missing_data_sources();
+		$expected = $source['step']===10 ? 15 : 30;
+		$ds = (int)db_fetch_cell_prepared('SELECT local_data_id FROM plugin_gnmi_metrics WHERE id=?',[$metric]);
+		$b = gnmi_queue_bindings($id)[$ds] ?? [];
+		check_queue(($b['step'] ?? 0)===$expected && $b['hours']===6, 'New subscription uses effective settings');
+	}
 	check_queue(gnmi_get_poller_interval(true)===$interval && gnmi_queue_remove_empty(), 'Full confirmation and unchanged global poller');
 	echo json_encode(['cacti'=>CACTI_VERSION, 'poller'=>$interval,'steps'=>[10,30],'confirmed'=>122,'result'=>'passed'])."\n";
 } finally {
+	db_execute("DELETE FROM settings WHERE name IN ('gnmi_graph_step','gnmi_graph_hours')");
 	check_queue(gnmi_uninstall_remove_cacti_objects(gnmi_uninstall_collect_resources()), 'Remove synthetic metadata');
 	foreach ($devices as $id) db_execute_prepared('DELETE FROM plugin_gnmi_devices WHERE id=?',[$id]);
 	foreach ($hosts as $id) db_execute_prepared('DELETE FROM host WHERE id=?',[$id]);

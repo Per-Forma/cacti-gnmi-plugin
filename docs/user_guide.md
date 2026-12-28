@@ -87,7 +87,7 @@ connection settings.
      `/`. Example (OpenConfig):
      `openconfig-interfaces:interfaces/interface[name=Ethernet1]/state/counters`
    - **Instance Identifier** — a short, unique label for the streamed instance
-     (e.g. `Ethernet1`, `ettp-40`). This keys the daemon's per-instance buffers
+     (e.g. `Ethernet1`, `ettp-40`). This identifies the queued source
      and the JSON storage, so it **must be unique per subscription on a device**.
    - **Auto-create data sources** (optional) — when set, the poller creates a
      Cacti data source for each metric automatically.
@@ -180,8 +180,10 @@ It shows, per accessible device:
   the saved connection settings and subscriptions remain; it is not derived from
   daemon state, data age, or last poll status.
 - **Daemon** — running/stopped, PID, uptime, memory usage.
-- **Data freshness** — time since the last JSON write; stale data (older than
-  ~2× the poller interval) is flagged.
+- **Data freshness** — age of the latest valid measurement. The collector
+  also reports its own liveness during quiet periods.
+- **Queue details** — measured cadence, effective graph step, heartbeat,
+  backlog, confirmed timestamps, and capacity. See [queue operations](queue.md).
 - **Last poll status / error** — surfaced from the device record.
 - **Orphan widget** — installation-wide orphan status, visible only to users
   with Cacti's **Users/Groups** permission. Manual cleanup additionally requires
@@ -220,7 +222,7 @@ reads preserve stale PID files for trusted lifecycle cleanup.
 | Put a graph on a tree | Management → Graph Trees (manual) |
 | Check device health | Plugins → gNMI Telemetry (dashboard) |
 | Restart a daemon | Plugins → gNMI Telemetry → device row → **Restart** |
-| Inspect raw data | `cat plugins/gnmi/runtime/storage/device_<id>.json` |
+| Inspect delivery | gNMI Status → Details → Persistent telemetry queue |
 
 ---
 
@@ -230,16 +232,12 @@ reads preserve stale PID files for trusted lifecycle cleanup.
 |---------|--------------|-------------|
 | Daemon won't start | No enabled subscription with metrics | Add a subscription + metric |
 | Dashboard shows `critical`/stale | Connection or auth failure | Daemon log: `plugins/gnmi/runtime/logs/device_<id>.log` (follow with `tail -F`; at most 30 MiB per device, including `.log.1`–`.log.5`) |
-| Graph empty / NaN | Wrong RRD type, or metric name mismatch | Bridge output (see below) |
+| Graph empty / NaN | Wrong RRD type, or metric name mismatch | Check source qualification, heartbeat and pending counts |
 | "Unsaved Changes Detected" on device form | (Resolved) modal sub-forms now detached from host form | Re-deploy latest plugin |
 | Banner about missing deps | venv/system packages missing | `SELECT * FROM settings WHERE name LIKE 'gnmi_req_%'` |
 
-**Manual bridge test** (what Cacti would receive for one data source):
-```bash
-docker exec cacti_app /var/www/html/cacti/plugins/gnmi/venv/bin/python3 \
-  /var/www/html/cacti/plugins/gnmi/scripts/gnmi_poller_bridge.py \
-  --device-id 1 --local-data-id 6
-```
+To inspect a file, use `rrdtool info` and `rrdtool fetch` in read-only mode.
+Never send an independent update to a gNMI-managed file.
 
 For the full diagnostic playbook see [troubleshooting.md](troubleshooting.md).
 

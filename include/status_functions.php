@@ -241,9 +241,13 @@ function gnmi_get_dashboard_summary() {
 
 		$q = gnmi_queue_snapshot($device_id);
 		if ($collection_enabled && $q) {
+			// The collector evaluates freshness against each metric's own
+			// heartbeat. A quiet source need not match the host poller cadence.
+			$health = gnmi_calculate_health_status($daemon_status, null, $device['last_poll_status']);
 			if (in_array($q['status'], ['paused','error','critical'], true) || $q['age']>30) {
 				$health = 'critical';
-			} elseif ($health !== 'critical' && ($q['status'] !== 'ok' || $device['last_poll_status']==='partial')) {
+			} elseif ($health !== 'critical' && ($q['status'] !== 'ok' || $device['last_poll_status']==='partial'
+				|| $q['connection']!=='connected')) {
 				$health = 'warning';
 			}
 		}

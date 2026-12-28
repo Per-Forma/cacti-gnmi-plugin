@@ -148,6 +148,9 @@ for required_file in \
 	"gnmi/ajax_handler.php" "gnmi/include/subscription_actions.php" \
 	"gnmi/scripts/requirements.txt" "gnmi/scripts/gnmi_tls.py" \
 	"gnmi/scripts/gnmi_database_config.php" "gnmi/include/database_config.php" \
+	"gnmi/scripts/gnmi_queue.py" "gnmi/scripts/gnmi_queue_delivery.py" "gnmi/scripts/gnmi_queue_preflight.php" \
+	"gnmi/include/queue.php" "gnmi/include/queue_delivery.php" "gnmi/include/queue_profiles.php" \
+	"gnmi/include/queue_status.php" "docs/queue.md" "gnmi/docs/queue.md" \
 	"gnmi/include/poller_bridge.php" "docs/install.md" "gnmi/docs/install.md" "RELEASE_NOTES.md"; do
 	if [ ! -f "$PACKAGE_DIR/$required_file" ]; then
 		echo "ERROR: required package file is missing: $required_file" >&2

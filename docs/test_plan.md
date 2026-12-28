@@ -61,7 +61,7 @@ defined by this test plan.
 | 2.3 | Add metrics (e.g. `in-octets`, `out-octets`) | Metrics saved with sanitized `cacti_field_name`s; RRD types as chosen |
 | 2.4 | Wait one poller cycle, check daemon | `gnmi_daemon_ctl.py health --device-id <id>` → `running: true`, `status: connected` |
 | 2.5 | Inspect JSON storage | `storage/device_<id>.json` updates every collection interval; instance-keyed `metric_groups` present |
-| 2.6 | Run the bridge manually for a data source | Outputs `field:value` pairs with real, non-`U` values |
+| 2.6 | Check queue details after qualification | Verified RRD time advances and pending count drops |
 
 ---
 
@@ -101,7 +101,7 @@ defined by this test plan.
 | 5.2 | **Unreachable device** | Use a bad IP or block the gNMI port | Connection times out; exponential backoff (1→60 s) visible in `device_<id>.log`; dashboard flags device; other devices keep collecting |
 | 5.3 | **Wrong port** | Point to a closed/non-gNMI port | gRPC connect failure logged; no telemetry; device flagged; recovers automatically when corrected |
 | 5.4 | **Malformed / unsupported path** | Subscribe to a path the device rejects | Subscription error logged; that subscription yields no data; valid subscriptions on the device still work |
-| 5.5 | **Stale data** | Pause/kill the daemon process, leave the device enabled | Bridge stops emitting fresh values (outputs `U`/nothing past staleness threshold ≈ 2× poller interval); dashboard data-freshness flags stale; daemon auto-restarts next cycle |
+| 5.5 | **Stale data** | Interrupt the stream without killing the process | The source warns while the process remains alive. Previously committed readings still drain. |
 | 5.6 | **Invalid config input** | Submit empty hostname, port out of 1–65535, interval out of 5–300, or a path with no `/` | Server-side validation rejects with a user-visible message; nothing persisted; no daemon started for invalid data |
 | 5.7 | **Counter reset / wrap** | Clear counters on the device (or observe a 32-bit wrap) | COUNTER DS handles wrap; no sustained NaN spike on the graph after the fix for instance-keyed buffering |
 | 5.8 | **Certificate mismatch (TLS)** | Use a CA/`tls_override` that doesn't match the device cert | TLS handshake failure logged clearly; device flagged; resolves when cert/override corrected (`skip_verify` only as a lab workaround) |

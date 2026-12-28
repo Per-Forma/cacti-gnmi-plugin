@@ -1,6 +1,17 @@
 # A native volume makes service write checks meaningful on Docker Desktop too.
 services:
   cacti:
+    # Once the archive is deployed, avoid index.php during the no-auth test.
+    # Cacti restores authentication on a login-page request.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          if test -f /tmp/access-fixture.php; then
+            curl -fsS http://127.0.0.1/cacti/plugins/gnmi/INFO >/dev/null;
+          else
+            curl -fsS http://127.0.0.1/cacti/index.php >/dev/null;
+          fi
     volumes:
       - archive_plugin:/var/www/html/cacti/plugins/gnmi
 volumes:

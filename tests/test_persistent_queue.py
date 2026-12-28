@@ -338,3 +338,39 @@ def test_live_queue_prevents_teardown(tmp_path):
     path.chmod(0o600)
     check_empty(tmp_path,req['installation_id'],device_id=1)
     assert path.exists()
+
+
+def test_group_commit_failure_reconciles_each_intent(tmp_path,monkeypatch):
+    import sqlite3
+    q,req=fixture(tmp_path,count=3)
+    for n in range(61):
+        feed(q,n,count=3)
+    original=worker.confirm
+
+    def fail_first_confirmation(*args):
+        original(*args)
+        raise sqlite3.OperationalError('simulated commit failure')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker,'confirm',fail_first_confirmation)
+        with pytest.raises(sqlite3.OperationalError):
+            worker.run(req)
+    assert q.summary()['pending']==183
+    assert q.db.execute('SELECT COUNT(*) FROM delivery_intent').fetchone()[0]==3
+    assert [r[2] for r in worker.run(req)['results']]==['written']*3
+    assert q.summary()['pending']==0
+    reference(tmp_path,req['sources'][0],10,list(range(61)))
+    q.close()
+
+
+def test_damaged_source_does_not_block_healthy_partner(tmp_path):
+    q,req=fixture(tmp_path,count=2)
+    for n in range(61):
+        feed(q,n,count=2)
+    first=Path(req['sources'][0]['path'])
+    first.parent.mkdir()
+    first.write_text('retain this file')
+    assert [r[2] for r in worker.run(req)['results']]==['foreign','written']
+    assert q.summary()['pending']==61
+    assert first.read_text()=='retain this file'
+    q.close()

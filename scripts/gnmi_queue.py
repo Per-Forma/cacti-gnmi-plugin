@@ -427,7 +427,8 @@ class DeviceQueue:
         self.db.execute('UPDATE sources SET confirmed_epoch=?,confirmed_ns=?,confirmed_value=?,'
                         'confirmed=confirmed+?,pending=pending-? WHERE generation=?',
                         (last['epoch'], timestamp, last['value'], len(ids), len(ids), generation))
-        self.db.executemany('DELETE FROM readings WHERE id=?', [(i,) for i in ids])
+        placeholders = ','.join('?' for _ in ids)
+        self.db.execute('DELETE FROM readings WHERE id IN (' + placeholders + ')', ids)
 
 
     def summary(self):

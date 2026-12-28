@@ -31,8 +31,8 @@ function gnmi_bridge_diagnostic($category) {
 }
 
 /** Argument arrays and separate private pipes: never put credentials in argv or logs. */
-function gnmi_run_bridge(array $command, $payload, $target, $max_input = 65536) {
-    $end = min($target, gnmi_bridge_now() + 5);
+function gnmi_run_bridge(array $command, $payload, $target, $max_input = 65536, $timeout = 5) {
+    $end = min($target, gnmi_bridge_now() + $timeout);
     $result = ['exit_code'=>-1,'stdout'=>'','category'=>'execution','phase'=>'execution'];
     if ($end - gnmi_bridge_now() < .2) { $result['category']='deferred'; return $result; }
     if (!function_exists('proc_open') || !is_string($payload) || strlen($payload)>$max_input) {

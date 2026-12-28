@@ -69,7 +69,7 @@ python3 "$script_dir/protected_installation.py" "$container" >"$evidence/ownersh
 docker exec "$container" php -v >"$evidence/php-version.txt"
 docker exec "$container" "$plugin/venv/bin/python3" --version >"$evidence/python-version.txt"
 docker exec "$container" "$plugin/venv/bin/python3" -m pip list --format=json >"$evidence/python-packages.json"
-docker exec -u www-data "$container" "$plugin/venv/bin/python3" -c 'import grpc, pygnmi, pymysql, rrdtool, yaml'
+docker exec -u www-data "$container" "$plugin/venv/bin/python3" -c 'import grpc, pygnmi, pymysql, rrdtool, yaml, sqlite3'
 docker exec -u www-data "$container" "$plugin/venv/bin/python3" -m pip check
 stage=php_harnesses
 docker exec -u www-data "$container" sh -c '

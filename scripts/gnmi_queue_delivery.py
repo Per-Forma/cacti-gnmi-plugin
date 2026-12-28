@@ -97,68 +97,68 @@ def read_page(queue, binding):
     """Allow ingestion to finalize the prefix. An existing intent is immutable."""
     generation = binding['generation']
     db = queue.db
-    with queue.transaction():
-        source = db.execute('SELECT * FROM sources WHERE generation=?', (generation,)).fetchone()
-        require(source and source['local_data_id'] == binding['id']
-                and source['metric_id'] == binding['metric_id']
-                and source['field'] == binding['field']
-                and source['step'] == binding['step'] and source['active']
-                and source['rrd_type'] == binding['type']
-                and source['subscription_id'] == binding['subscription_id']
-                and source['instance'] == binding['instance']
-                and source['timestamp_mode'] == binding['timestamp_mode']
-                and source['explicit_heartbeat'] == binding['explicit'], 'binding')
-        intent = db.execute('SELECT * FROM delivery_intent WHERE generation=?',
-                            (generation,)).fetchone()
-        rows = queue.ready(generation, intent['row_count'] if intent else PAGE_SIZE,
-                           approved_interval=binding['approved'])
-        source = db.execute('SELECT * FROM sources WHERE generation=?', (generation,)).fetchone()
-        if intent:
-            require(rows and record_digest(rows) == intent['digest']
-                    and rows[-1]['epoch'] == intent['end_epoch'], 'intent')
-        if not rows:
-            require(source['qualification'] in ('native', 'aggregate', 'approved'),
-                    'qualification')
-            require(not source['pending'], 'waiting')
-            return None
-        require(source['observed_interval'] <= binding['step']
-                or binding['approved'] == source['observed_interval'], 'approval')
-        require(source['heartbeat'] >= source['observed_interval'] > 0, 'heartbeat')
-        saved = db.execute('SELECT * FROM delivery_file WHERE generation=?',
-                           (generation,)).fetchone()
-        if saved:
-            require(source['heartbeat'] == binding['heartbeat'], 'heartbeat')
-            require(not source['confirmed_epoch'] or
-                    saved['verified_epoch'] == source['confirmed_epoch'], 'position')
-        else:
-            require(not source['confirmed_epoch'], 'identity')
-            if binding['heartbeat'] != source['heartbeat']:
-                require(not binding['explicit'] and not intent, 'heartbeat')
-                return source['heartbeat']
-        require(all(a['epoch'] < b['epoch'] for a, b in zip(rows, rows[1:]))
-                and 1_000_000_000 <= rows[0]['epoch'] <= rows[-1]['epoch'] <= int(time.time()),
-                'clock')
-        if intent:
-            require(intent['prior_epoch'] == (saved['verified_epoch'] if saved else
-                                              rows[0]['epoch'] - 1), 'intent')
-        else:
-            db.execute('INSERT INTO delivery_intent VALUES (?,?,?,?,?)',
-                       (generation, rows[-1]['epoch'], record_digest(rows), len(rows),
-                        saved['verified_epoch'] if saved else rows[0]['epoch'] - 1))
-        return rows, saved, intent
+    require(queue.db.in_transaction, 'intent')
+    source = db.execute('SELECT * FROM sources WHERE generation=?', (generation,)).fetchone()
+    require(source and source['local_data_id'] == binding['id']
+            and source['metric_id'] == binding['metric_id']
+            and source['field'] == binding['field']
+            and source['step'] == binding['step'] and source['active']
+            and source['rrd_type'] == binding['type']
+            and source['subscription_id'] == binding['subscription_id']
+            and source['instance'] == binding['instance']
+            and source['timestamp_mode'] == binding['timestamp_mode']
+            and source['explicit_heartbeat'] == binding['explicit'], 'binding')
+    intent = db.execute('SELECT * FROM delivery_intent WHERE generation=?',
+                        (generation,)).fetchone()
+    rows = queue.ready(generation, intent['row_count'] if intent else PAGE_SIZE,
+                       approved_interval=binding['approved'])
+    source = db.execute('SELECT * FROM sources WHERE generation=?', (generation,)).fetchone()
+    if intent:
+        require(rows and record_digest(rows) == intent['digest']
+                and rows[-1]['epoch'] == intent['end_epoch'], 'intent')
+    if not rows:
+        require(source['qualification'] in ('native', 'aggregate', 'approved'),
+                'qualification')
+        require(not source['pending'], 'waiting')
+        return None
+    require(source['observed_interval'] <= binding['step']
+            or binding['approved'] == source['observed_interval'], 'approval')
+    require(source['heartbeat'] >= source['observed_interval'] > 0, 'heartbeat')
+    saved = db.execute('SELECT * FROM delivery_file WHERE generation=?',
+                       (generation,)).fetchone()
+    if saved:
+        require(source['heartbeat'] == binding['heartbeat'], 'heartbeat')
+        require(not source['confirmed_epoch'] or
+                saved['verified_epoch'] == source['confirmed_epoch'], 'position')
+    else:
+        require(not source['confirmed_epoch'], 'identity')
+        if binding['heartbeat'] != source['heartbeat']:
+            require(not binding['explicit'] and not intent, 'heartbeat')
+            return source['heartbeat']
+    require(all(a['epoch'] < b['epoch'] for a, b in zip(rows, rows[1:]))
+            and 1_000_000_000 <= rows[0]['epoch'] <= rows[-1]['epoch'] <= int(time.time()),
+            'clock')
+    if intent:
+        require(intent['prior_epoch'] == (saved['verified_epoch'] if saved else
+                                          rows[0]['epoch'] - 1), 'intent')
+    else:
+        db.execute('INSERT INTO delivery_intent VALUES (?,?,?,?,?)',
+                   (generation, rows[-1]['epoch'], record_digest(rows), len(rows),
+                    saved['verified_epoch'] if saved else rows[0]['epoch'] - 1))
+    return rows, saved, intent
 
 
 def confirm(queue, generation, rows, prefix, stamp):
     """Checkpoint only the exact proven prefix, after file sync."""
-    with queue.transaction():
-        written = queue.db.execute(
-            'DELETE FROM delivery_intent WHERE generation=? AND digest=?',
-            (generation, record_digest(rows)))
-        require(written.rowcount == 1, 'intent')
-        queue.confirm(generation, prefix)
-        queue.db.execute('UPDATE delivery_file SET stamp=?,verified_epoch=? WHERE generation=?',
-                         (stamp, prefix[-1]['epoch'], generation))
-        queue.db.execute("UPDATE sources SET delivery_error='' WHERE generation=?", (generation,))
+    require(queue.db.in_transaction, 'intent')
+    written = queue.db.execute(
+        'DELETE FROM delivery_intent WHERE generation=? AND digest=?',
+        (generation, record_digest(rows)))
+    require(written.rowcount == 1, 'intent')
+    queue.confirm(generation, prefix)
+    queue.db.execute('UPDATE delivery_file SET stamp=?,verified_epoch=? WHERE generation=?',
+                     (stamp, prefix[-1]['epoch'], generation))
+    queue.db.execute("UPDATE sources SET delivery_error='' WHERE generation=?", (generation,))
 
 
 def provision(queue, path, binding, start):
@@ -191,13 +191,12 @@ def provision(queue, path, binding, start):
                                 (binding['generation'],)).fetchone()
 
 
-def deliver(queue, binding, root, host_id):
+def deliver(queue, binding, root, host_id, page, confirmations):
     """Deliver one bounded page. Reconcile any abandoned intent before new work."""
     generation = binding['generation']
     path = Path(root) / str(host_id) / (str(binding['id']) + '.rrd')
     require(path.is_absolute() and path.resolve() == path and str(path) == binding['path'],
             'identity')
-    page = read_page(queue, binding)
     if page is None:
         return 'idle'
     if isinstance(page, int):
@@ -220,12 +219,12 @@ def deliver(queue, binding, root, host_id):
     else:
         # A worker may have crashed after applying a prefix but before confirmation.
         require(intent is not None and old < current <= rows[-1]['epoch'], 'position')
+        sync_file(path, (saved['dev'], saved['inode']))
     prefix = [r for r in rows if r['epoch'] <= current]
     require(prefix and prefix[-1]['epoch'] == current and
             str(last_value) == prefix[-1]['value'], 'unverified_write')
-    sync_file(path, (saved['dev'], saved['inode']))
     require(stamp == file_stat(path).st_ctime_ns, 'identity')
-    confirm(queue, generation, rows, prefix, stamp)
+    confirmations.append((generation, rows, prefix, stamp))
     return 'more' if len(rows) == PAGE_SIZE or len(prefix) < len(rows) else 'written'
 
 
@@ -247,26 +246,47 @@ def run(request):
                   os.open(p, flags | os.O_NOFOLLOW, 0o600)) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             initialize(queue.db)
-            for source in sources:
+            # Bound lock time for a busy collector. Commit intents together,
+            # release SQLite during disk I/O, then retire verified prefixes in
+            # a second short transaction. A failed commit leaves all intents.
+            for offset in range(0, len(sources), 8):
                 if time.monotonic() >= request['deadline']:
                     break
-                try:
-                    require(source['step'] in (10, 15, 30, 60)
-                            and re.fullmatch('[a-zA-Z0-9_]{1,19}', source['field'])
-                            and source['archives']
-                            and all(width > 0 and count > 0 for width, count in source['archives']),
-                            'schema')
-                    outcome = deliver(queue, source, request['rradir'], request['host_id'])
-                except Hold as error:
-                    outcome = str(error)
-                except (OSError, rrdtool.OperationalError, rrdtool.ProgrammingError):
-                    outcome = 'rrd'
-                except sqlite3.Error:
-                    outcome = 'queue'
-                if isinstance(outcome, str) and outcome not in ('written', 'more', 'idle', 'waiting'):
-                    queue.db.execute('UPDATE sources SET delivery_error=? WHERE generation=?',
-                                     (outcome, source['generation']))
-                result['results'].append([source['id'], source['generation'], outcome])
+                batch = sources[offset:offset+8]
+                pages = []
+                with queue.transaction():
+                    for source in batch:
+                        try:
+                            require(source['step'] in (10, 15, 30, 60)
+                                    and re.fullmatch('[a-zA-Z0-9_]{1,19}', source['field'])
+                                    and source['archives']
+                                    and all(w > 0 and n > 0 for w, n in source['archives']),
+                                    'schema')
+                            pages.append(read_page(queue, source))
+                        except Hold as error:
+                            pages.append(str(error))
+                confirmations, errors = [], []
+                for source, page in zip(batch, pages):
+                    if time.monotonic() >= request['deadline']:
+                        break
+                    try:
+                        outcome = page if isinstance(page, str) else deliver(
+                            queue, source, request['rradir'], request['host_id'], page, confirmations)
+                    except Hold as error:
+                        outcome = str(error)
+                    except (OSError, rrdtool.OperationalError, rrdtool.ProgrammingError):
+                        outcome = 'rrd'
+                    except sqlite3.Error:
+                        outcome = 'queue'
+                    if isinstance(outcome, str) and outcome not in ('written', 'more', 'idle', 'waiting'):
+                        errors.append((outcome, source['generation']))
+                    result['results'].append([source['id'], source['generation'], outcome])
+                if confirmations or errors:
+                    with queue.transaction():
+                        for confirmation in confirmations:
+                            confirm(queue, *confirmation)
+                        queue.db.executemany('UPDATE sources SET delivery_error=? WHERE generation=? '
+                                             'AND delivery_error<>?', [(e, g, e) for e, g in errors])
     finally:
         queue.close()
     return result

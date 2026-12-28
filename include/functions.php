@@ -1924,6 +1924,21 @@ function gnmi_manage_daemons($collection_target = null) {
 	gnmi_collect_telemetry($collection_target);
 }
 
+/** A manual restart allows both controller deadlines (stop and start).
+ * Automatic work must still yield within the inherited lifecycle budget.
+ * Keep credentials and large interface inventories out of argv.
+ */
+function gnmi_launch_controller($python, $controller, $action, $device_id, $daemon_config) {
+	$target = $GLOBALS['gnmi_lifecycle_target'] ?? (gnmi_bridge_now()+24);
+	$run = gnmi_run_bridge([$python, $controller, $action, '--device-id', (string)$device_id,
+		'--config', '-', '--storage-dir', gnmi_get_storage_dir(), '--log-dir', gnmi_get_logs_dir()],
+		json_encode($daemon_config), $target, 2097152, 24);
+	if ($run['category'] !== null) {
+		cacti_log('gNMI controller ' . $action . ' failed for device ' . (int)$device_id . ' (' . $run['category'] . ')', false, 'PLUGIN');
+	}
+	return $run['stdout'];
+}
+
 /**
  * Start a daemon for a specific device.
  *
@@ -1978,12 +1993,7 @@ function gnmi_start_daemon(array $device) {
 		return false;
 	}
 
-	// Keep credentials and large interface inventories out of argv.
-	$target = $GLOBALS['gnmi_lifecycle_target'] ?? (gnmi_bridge_now()+5);
-	$run = gnmi_run_bridge([$python_bin, $daemon_ctl, 'start', '--device-id', (string)$device_id,
-		'--config', '-', '--storage-dir', gnmi_get_storage_dir(), '--log-dir', gnmi_get_logs_dir()],
-		json_encode($daemon_config), $target, 2097152);
-	$output = $run['stdout'];
+	$output = gnmi_launch_controller($python_bin, $daemon_ctl, 'start', $device_id, $daemon_config);
 
 	// Add null check before strpos
 	if (empty($output)) {
@@ -2058,12 +2068,7 @@ function gnmi_restart_daemon(array $device) {
 		return false;
 	}
 
-	// Keep credentials and large interface inventories out of argv.
-	$target = $GLOBALS['gnmi_lifecycle_target'] ?? (gnmi_bridge_now()+5);
-	$run = gnmi_run_bridge([$python_bin, $daemon_ctl, 'restart', '--device-id', (string)$device_id,
-		'--config', '-', '--storage-dir', gnmi_get_storage_dir(), '--log-dir', gnmi_get_logs_dir()],
-		json_encode($daemon_config), $target, 2097152);
-	$output = $run['stdout'];
+	$output = gnmi_launch_controller($python_bin, $daemon_ctl, 'restart', $device_id, $daemon_config);
 
 	if (empty($output)) {
 		return false;
@@ -2533,7 +2538,7 @@ function gnmi_are_python_deps_available() {
     if ($python_bin === false) {
         return false; // Venv doesn't exist
     }
-    $cmd = escapeshellarg($python_bin) . ' -c "import pygnmi" 2>&1';
+    $cmd = escapeshellarg($python_bin) . ' -c "import pygnmi, sqlite3" 2>&1';
     $out = array();
     $rc = 0;
     @exec($cmd, $out, $rc);

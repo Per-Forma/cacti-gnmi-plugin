@@ -8,6 +8,7 @@ require './plugins/gnmi/include/subscription_functions.php';
 function require_bridge($ok,$why){if(!$ok)throw new RuntimeException($why);}
 // The runner uses a labeled fresh package installation. Refuse populated plugin databases.
 require_bridge((int)db_fetch_cell('SELECT COUNT(*) FROM plugin_gnmi_devices')===0,'Requires a fresh disposable plugin database');
+$original_interval = db_fetch_cell("SELECT value FROM settings WHERE name='poller_interval'");
 db_execute("REPLACE INTO settings(name,value) VALUES('poller_interval','10')");
 $devices=[];$sources=[];$hosts=[];$epoch=(int)(floor(time()/10)*10)-20;
 try{
@@ -114,6 +115,11 @@ try{
  require_bridge(db_fetch_assoc('SELECT id,last_poll_time,last_poll_status FROM plugin_gnmi_devices ORDER BY id')===$before,'Lifecycle-consumed target defers without failing unattempted devices');
  echo json_encode(['cacti'=>CACTI_VERSION,'php'=>PHP_VERSION,'poller_uid'=>posix_geteuid(),'poller_interval'=>10,'sources'=>count($sources),'collector_seconds'=>$elapsed,'startup_hook_seconds'=>$hook_elapsed,'whole_hook_hard_bound'=>false,'shared_failure_seconds'=>$failure_time,'exact_rrd_samples'=>count($sources),'rendered_graphs'=>count($sources),'result'=>'passed'])."\n";
 }finally{
+ if (is_numeric($original_interval)) {
+  db_execute_prepared("REPLACE INTO settings(name,value) VALUES('poller_interval',?)", [$original_interval]);
+ } else {
+  db_execute("DELETE FROM settings WHERE name='poller_interval'");
+ }
  // Remove Cacti fixture ownership before the FK cascade removes its resource mapping.
  require_once './plugins/gnmi/setup.php';
  require_bridge(gnmi_uninstall_stop_daemons($devices),'Stop fixture daemons');
