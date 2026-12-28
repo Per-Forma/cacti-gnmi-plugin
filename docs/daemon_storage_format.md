@@ -1,4 +1,7 @@
-# Daemon Storage Format Specification
+# Daemon Storage Format Specification (legacy snapshots)
+
+The current Cacti poller uses the [persistent telemetry queue](queue.md).
+The following reference applies only to standalone legacy fixtures.
 
 **Version:** 1.0
 **Phase:** 2.5 - Daemon Infrastructure

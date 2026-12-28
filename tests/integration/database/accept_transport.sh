@@ -69,14 +69,18 @@ docker exec -u root "$client" mkdir -p "$plugin/tests/integration/cacti_compat" 
 docker cp "$script_dir/../cacti_compat/test_bridge_database_real.php" "$client:$plugin/tests/integration/cacti_compat/test_bridge_database_real.php"
 docker exec -u root "$client" chown -R www-data:www-data "$plugin/runtime"
 for route in tls socket; do
+  # These databases represent separate fresh installations. Keep both
+  # histories intact even when their host and data-source IDs coincide.
+  runtime="$plugin/runtime/$route"
+  docker exec -u www-data "$client" mkdir -m 750 "$runtime"
   if [[ "$route" == tls ]]; then server=$database; db_socket=/sock/mysql.sock; else server=$socket_db; db_socket=/sock/only.sock; fi
   docker exec "$client" cat /var/www/html/cacti/cacti.sql | docker exec -i "$server" mariadb --socket="$db_socket" -uroot -pdisposable-bridge-root cacti
   docker exec -u www-data "$client" php /tmp/native-parent-config.php "$route"
   docker exec -u www-data "$client" php /var/www/html/cacti/cli/install_cacti.php --accept-eula --install --force --mode=1 --cron=60 >"$work/native-install-$route.txt" 2>&1
-  docker exec -u www-data "$client" php /var/www/html/cacti/cli/plugin_manage.php --plugin=gnmi --install --enable >"$work/native-plugin-$route.txt" 2>&1
-  docker exec -u www-data "$client" php -r 'chdir("/var/www/html/cacti");require "./include/cli_check.php";api_plugin_enable("gnmi");'
+  docker exec -u www-data -e GNMI_RUNTIME_DIR="$runtime" "$client" php /var/www/html/cacti/cli/plugin_manage.php --plugin=gnmi --install --enable >"$work/native-plugin-$route.txt" 2>&1
+  docker exec -u www-data -e GNMI_RUNTIME_DIR="$runtime" "$client" php -r 'chdir("/var/www/html/cacti");require "./include/cli_check.php";api_plugin_enable("gnmi");'
   docker exec -u www-data "$client" sh -c 'test ! -w /var/www/html/cacti/plugins/gnmi && test ! -w /var/www/html/cacti/plugins/gnmi/scripts && test ! -w /var/www/html/cacti/plugins/gnmi/venv'
-  docker exec -u www-data "$client" php "$plugin/tests/integration/cacti_compat/test_bridge_database_real.php" >"$work/native-flow-$route.json" 2>"$work/native-flow-$route.stderr"
+  docker exec -u www-data -e GNMI_RUNTIME_DIR="$runtime" -e GNMI_FIXTURE_ROUTE="$route" "$client" php "$plugin/tests/integration/cacti_compat/test_bridge_database_real.php" >"$work/native-flow-$route.json" 2>"$work/native-flow-$route.stderr"
   python3 - "$work/native-flow-$route.json" <<'PYVALIDATE'
 import json, sys
 from pathlib import Path

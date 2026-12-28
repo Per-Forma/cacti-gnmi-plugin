@@ -50,7 +50,8 @@ if ($mode === 'setup') {
         if (in_array($name, array('A', 'B'))) {
             $subscription = gnmi_create_subscription($id, '/interfaces/interface/state/counters', 'access-test', array('auto_create_datasources'=>false));
             access_require($subscription > 0, 'Subscription fixture failed');
-            access_require(gnmi_add_metric_to_subscription($subscription, 'in-octets', 'COUNTER') > 0, 'Metric fixture failed');
+            $metric = gnmi_add_metric_to_subscription($subscription, 'in-octets', 'COUNTER');
+            access_require($metric > 0 && gnmi_create_data_source_for_metric($metric) > 0, 'Bound metric fixture failed');
         }
         gnmi_log_event($id, 'error', array('message'=>'EVENT-MARKER-' . $name));
         $devices[$name] = array('id'=>(int)$id, 'host_id'=>(int)$host_id);

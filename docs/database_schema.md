@@ -58,6 +58,9 @@ One row stores the gNMI connection and daemon state for one Cacti host.
 | `skip_verify` | boolean, `FALSE` | Disables certificate verification when explicitly selected |
 | `tls_cipher_policy` | `default` or `legacy_compatibility`, default `default` | Selects gRPC defaults or the explicit vendor-neutral legacy TLS allowance |
 | `collection_interval` | unsigned integer, `10` | Requested daemon collection interval in seconds |
+| `graph_step` | unsigned integer, `0` | Inherit or override the default step |
+| `timestamp_mode` | enum, `device` | Device or receipt time |
+| `queue_bytes` | unsigned bigint | Reserved local allocation |
 | `encoding` | varchar(50), `JSON_IETF` | gNMI wire encoding |
 | `last_poll_time` | nullable timestamp | Most recent successful poll time |
 | `last_poll_status` | varchar(50), `never` | Current poll status |
@@ -77,7 +80,8 @@ device.
 | `id` | unsigned integer, auto-increment | Subscription identifier |
 | `device_id` | unsigned integer, required | Foreign key to `plugin_gnmi_devices.id` |
 | `subscription_path` | text, required | Path sent in the gNMI subscription |
-| `instance_identifier` | varchar(100), required | Unique runtime-buffer label chosen by the operator |
+| `graph_profile_id` | unsigned integer, `0` | Profile pinned on first source creation |
+| `instance_identifier` | varchar(100), required | Unique subscription label chosen by the operator |
 | `enabled` | boolean, `TRUE` | Enables the subscription |
 | `discovery_mode` | `manual`, `discovered`, or `template`; default `manual` | Records how the definition was created |
 | `auto_create_datasources` | boolean, `TRUE` | Provisions Cacti data sources for metrics |
@@ -102,7 +106,10 @@ mapping.
 | `metric_name` | varchar(255), required | Metric name received from the target |
 | `cacti_field_name` | varchar(19), required | Sanitized Cacti/RRD field name |
 | `rrd_type` | `COUNTER`, `GAUGE`, `DERIVE`, or `ABSOLUTE`; default `COUNTER` | RRD data-source type |
-| `rrd_heartbeat` | unsigned integer, `600` | SQL fallback; runtime uses twice the effective poll interval |
+| `rrd_heartbeat` | unsigned integer, `15` | Expected sample gap with jitter margin |
+| `heartbeat_explicit` | boolean | User selected a fixed heartbeat |
+| `approved_generation`, `approved_step`, `approved_interval` | binding digest and integers | Slow-source approval scope |
+| `approved_by`, `approved_at` | user ID and UTC time | Last operator acknowledgement |
 | `rrd_min`, `rrd_max` | varchar(20), `0` and `U` | RRD bounds |
 | `enabled` | boolean, `TRUE` | Enables collection |
 | `discovered` | boolean, `FALSE` | Records automatic discovery |
@@ -152,24 +159,13 @@ duplicating them in plugin-owned schema:
 - `gnmi_*` settings that cache provisioned object identifiers and dependency
   status.
 
-The profile step is 10 seconds. Its heartbeat is reconciled to twice Cacti's
-effective poller interval. RRA definitions retain high-resolution data for six
-hours and consolidate longer daily, weekly, and monthly windows.
+The default profile stores one day at ten-second resolution. Each subscription
+pins the selected profile when its first data source is created. Owned profile
+IDs and hashes are kept in settings. See [queue configuration](queue.md).
 
 ## Data flow
 
-1. The Cacti device form writes connection settings to `plugin_gnmi_devices`.
-2. The operator creates subscriptions and metrics in the corresponding child
-   tables.
-3. The poller lifecycle hook renders daemon configuration from those rows.
-4. The per-device daemon streams gNMI data into protected JSON runtime storage.
-5. The PHP poller hook invokes the poller bridge for each Cacti data source. The
-   bridge resolves expected metrics from the database and emits timestamped
-   values from runtime storage.
-6. The PHP poller hook validates the bridge output, prepares the Cacti-managed
-   RRD file, and writes samples with `rrdtool update`. Cacti owns the data-source
-   and graph metadata and renders the resulting graphs. Lifecycle and error
-   activity is recorded in `plugin_gnmi_events`.
-
-For the complete runtime path, see [Architecture](architecture.md) and the
-[poller bridge API](poller_api.md).
+The local collector persists ordered measurements in a per-device SQLite
+database. JSON contains health information. Cacti supplies the authorized
+bindings and graph metadata. The poller invokes a local Python worker for
+`rrdtool update` and verified confirmation. See [Architecture](architecture.md).

@@ -12,7 +12,7 @@ function package_require($condition, $message) {
 $mode = getenv('PACKAGE_FIXTURE_MODE');
 if ($mode === 'probes' || $mode === 'remove-probes') {
     require_once './plugins/gnmi/include/functions.php';
-    foreach (array('storage/install-probe.json','certs/install-probe.key','logs/install-probe.log') as $probe) {
+    foreach (array('storage/install-probe.sqlite3','storage/install-probe.sqlite3-shm','storage/install-probe.sqlite3-wal','storage/.tmp_device_test.json','storage/install-probe.json','certs/install-probe.key','logs/install-probe.log') as $probe) {
         $path = gnmi_get_runtime_dir() . '/' . $probe;
         if ($mode === 'probes') {
             package_require(file_put_contents($path, 'gnmi-install-probe') !== false, 'Cannot create nonsecret probe');

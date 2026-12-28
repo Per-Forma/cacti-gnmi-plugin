@@ -649,7 +649,7 @@ def main():
 
             if args.config:
                 try:
-                    config = json.loads(args.config)
+                    config = json.loads(sys.stdin.buffer.read(2097153) if args.config == '-' else args.config)
                 except json.JSONDecodeError as e:
                     print(f"Error parsing config JSON: {e}", file=sys.stderr)
                     sys.exit(1)
@@ -667,7 +667,7 @@ def main():
 
             if args.config:
                 try:
-                    config = json.loads(args.config)
+                    config = json.loads(sys.stdin.buffer.read(2097153) if args.config == '-' else args.config)
                 except json.JSONDecodeError as e:
                     print(f"Error parsing config JSON: {e}", file=sys.stderr)
                     sys.exit(1)

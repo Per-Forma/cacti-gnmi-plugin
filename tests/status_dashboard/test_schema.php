@@ -76,17 +76,17 @@ function test_current_schema_columns() {
 			'id', 'host_id', 'enabled', 'hostname', 'hostname_source', 'port',
 			'username', 'password', 'use_tls', 'compatibility_mode', 'ca_cert_path',
 			'client_key_path', 'client_cert_path', 'tls_override', 'skip_verify', 'tls_cipher_policy',
-			'collection_interval', 'encoding', 'last_poll_time', 'last_poll_status',
+			'collection_interval', 'graph_step', 'timestamp_mode', 'queue_bytes', 'encoding', 'last_poll_time', 'last_poll_status',
 			'last_error_message', 'created_on', 'modified_on',
 		),
 		'plugin_gnmi_subscriptions' => array(
-			'id', 'device_id', 'subscription_path', 'instance_identifier', 'enabled',
+			'id', 'device_id', 'graph_profile_id', 'subscription_path', 'instance_identifier', 'enabled',
 			'discovery_mode', 'auto_create_datasources', 'auto_create_graphs',
 			'last_discovery_time', 'discovery_status', 'notes', 'created_on', 'modified_on',
 		),
 		'plugin_gnmi_metrics' => array(
 			'id', 'subscription_id', 'metric_name', 'cacti_field_name', 'rrd_type',
-			'rrd_heartbeat', 'rrd_min', 'rrd_max', 'enabled', 'discovered',
+			'rrd_heartbeat', 'heartbeat_explicit', 'approved_generation', 'approved_step', 'approved_interval', 'approved_at', 'approved_by', 'rrd_min', 'rrd_max', 'enabled', 'discovered',
 			'datasource_created', 'metric_group', 'metric_direction', 'metric_graph_key',
 			'graph_created', 'local_data_id', 'graph_local_id', 'created_on', 'modified_on',
 		),
@@ -153,7 +153,7 @@ function test_current_schema_column_contracts() {
 		array('plugin_gnmi_subscriptions', 'auto_create_datasources', '1'),
 		array('plugin_gnmi_subscriptions', 'auto_create_graphs', '1'),
 		array('plugin_gnmi_metrics', 'rrd_type', 'COUNTER'),
-		array('plugin_gnmi_metrics', 'rrd_heartbeat', '600'),
+		array('plugin_gnmi_metrics', 'rrd_heartbeat', '15'),
 		array('plugin_gnmi_metrics', 'rrd_min', '0'),
 		array('plugin_gnmi_metrics', 'rrd_max', 'U'),
 		array('plugin_gnmi_metrics', 'enabled', '1'),
@@ -428,7 +428,7 @@ function test_populated_current_schema_reinstall_preserves_state() {
 		$schema_before = schema_definition_snapshot();
 		$metadata_before = provisioned_metadata_snapshot();
 
-		assert_equals(true, plugin_gnmi_install(), 'Current-schema reinstall should succeed');
+		assert_equals(false, plugin_gnmi_install(), 'Fresh installation refuses a populated schema');
 
 		$rows_after = array(
 			'device' => db_fetch_row_prepared('SELECT * FROM plugin_gnmi_devices WHERE id = ?', array($device_id)),

@@ -146,6 +146,15 @@ function gnmi_update_subscription($subscription_id, $fields) {
         return false;
     }
 
+    // Changing the meaning of an existing file would redirect pending history.
+    if (!empty($subscription['graph_profile_id'])) {
+        foreach (['subscription_path','instance_identifier'] as $key) {
+            if (isset($fields[$key]) && html_escape($fields[$key]) !== $subscription[$key]) {
+                return false;
+            }
+        }
+    }
+
     // Build update query
     $update_fields = [];
     $params = [];
@@ -222,6 +231,10 @@ function gnmi_delete_subscription($subscription_id) {
         return false;
     }
 
+    if (!empty($subscription['graph_profile_id'])) {
+        cacti_log('gNMI: Pause provisioned subscriptions to retain queue bindings.', false, 'PLUGIN');
+        return false;
+    }
     // Delete subscription (CASCADE will handle metrics)
     $result = db_execute_prepared(
         'DELETE FROM plugin_gnmi_subscriptions WHERE id = ?',
@@ -290,7 +303,9 @@ function gnmi_add_metric_to_subscription($subscription_id, $metric_name, $rrd_ty
     // Sanitize inputs
     $subscription_id = (int)$subscription_id;
     $metric_name = html_escape($metric_name);
-    $default_heartbeat = function_exists('gnmi_get_poller_interval') ? gnmi_get_poller_interval() * 2 : 600;
+    $sample = (int)db_fetch_cell_prepared('SELECT d.collection_interval FROM plugin_gnmi_devices d
+        JOIN plugin_gnmi_subscriptions s ON s.device_id=d.id WHERE s.id=?', [$subscription_id]);
+    $default_heartbeat = (int)ceil(1.5 * ($sample ?: 10));
     $rrd_heartbeat = isset($options['rrd_heartbeat']) ? (int)$options['rrd_heartbeat'] : $default_heartbeat;
     $rrd_min = isset($options['rrd_min']) ? html_escape($options['rrd_min']) : '0';
     $rrd_max = isset($options['rrd_max']) ? html_escape($options['rrd_max']) : 'U';
@@ -300,10 +315,10 @@ function gnmi_add_metric_to_subscription($subscription_id, $metric_name, $rrd_ty
     $result = db_execute_prepared("
         INSERT INTO plugin_gnmi_metrics (
             subscription_id, metric_name, cacti_field_name, rrd_type,
-            rrd_heartbeat, rrd_min, rrd_max, enabled,
+            rrd_heartbeat, heartbeat_explicit, rrd_min, rrd_max, enabled,
             metric_group, metric_direction, metric_graph_key
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ", array($subscription_id, $metric_name, $final_name, $rrd_type, $rrd_heartbeat, $rrd_min, $rrd_max, $enabled, $metric_group, $metric_direction, $metric_graph_key));
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ", array($subscription_id, $metric_name, $final_name, $rrd_type, $rrd_heartbeat, (int)isset($options['rrd_heartbeat']), $rrd_min, $rrd_max, $enabled, $metric_group, $metric_direction, $metric_graph_key));
 
     if ($result) {
         $metric_id = db_fetch_cell('SELECT LAST_INSERT_ID()');
@@ -400,6 +415,16 @@ function gnmi_update_metric($metric_id, $fields) {
         return false;
     }
 
+    if (!empty($metric['local_data_id'])) {
+        foreach (['metric_name','rrd_type','rrd_heartbeat','rrd_min','rrd_max','local_data_id'] as $key) {
+            if (isset($fields[$key]) && (string)$fields[$key] !== (string)$metric[$key]) {
+                return false;
+            }
+        }
+        // A form resubmission of the auto-selected value is not an override.
+        unset($fields['rrd_heartbeat']);
+    }
+
     // Build update query
     $update_fields = [];
     $params = [];
@@ -420,6 +445,7 @@ function gnmi_update_metric($metric_id, $fields) {
     }
 
     if (isset($fields['rrd_heartbeat'])) {
+        $update_fields[] = 'heartbeat_explicit = 1';
         $update_fields[] = 'rrd_heartbeat = ?';
         $params[] = (int)$fields['rrd_heartbeat'];
     }
@@ -527,6 +553,10 @@ function gnmi_delete_metric($metric_id) {
         return false;
     }
 
+    if (!empty($metric['local_data_id'])) {
+        cacti_log('gNMI: Pause provisioned metrics to retain queue bindings.', false, 'PLUGIN');
+        return false;
+    }
     // Delete metric
     $result = db_execute_prepared(
         'DELETE FROM plugin_gnmi_metrics WHERE id = ?',

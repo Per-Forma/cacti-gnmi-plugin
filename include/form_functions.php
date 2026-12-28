@@ -1,4 +1,5 @@
 <?php
+require_once __DIR__ . '/queue_profiles.php';
 /**
  * gNMI Device Form Functions (Phase 3.1)
  *
@@ -149,16 +150,14 @@ function gnmi_validate_form_input($post_data) {
 		$errors[] = 'Password is required';
 	}
 
-	// Validate optional numeric fields if provided
-	if (!empty($post_data['collection_interval'])) {
-		if (!is_numeric($post_data['collection_interval'])) {
-			$errors[] = 'Collection Interval must be a valid number';
-		} else {
-			$interval = intval($post_data['collection_interval']);
-			if ($interval < 5 || $interval > 300) {
-				$errors[] = 'Collection Interval must be between 5 and 300 seconds';
-			}
-		}
+	if (!in_array((string)($post_data['collection_interval'] ?? 10), ['5','10'], true)) {
+		$errors[] = 'Requested gNMI sample interval must be 5 or 10 seconds.';
+	}
+	if (!in_array((string)($post_data['graph_step'] ?? 0), ['0','10','15','30','60'], true)) {
+		$errors[] = 'Unsupported graph resolution.';
+	}
+	if (!in_array($post_data['timestamp_mode'] ?? 'device', ['device','receipt'], true)) {
+		$errors[] = 'Unsupported timestamp mode.';
 	}
 
 	$compatibility_mode = $post_data['compatibility_mode'] ?? 'standard';
@@ -293,6 +292,7 @@ function gnmi_detect_config_changes($existing_device, $post_data) {
 		'skip_verify' => 'skip_verify',
 		'tls_cipher_policy' => 'tls_cipher_policy',
 		'collection_interval' => 'collection_interval',
+		'timestamp_mode' => 'timestamp_mode',
 		'compatibility_mode' => 'compatibility_mode',
 		'encoding' => 'encoding'
 	];
@@ -456,6 +456,12 @@ function gnmi_process_device_save($host_id) {
 
 	// Validate required fields
 	$errors = gnmi_validate_form_input($resolved_post_data);
+	$clock_changed = isset($existing_device['timestamp_mode']) && $existing_device['timestamp_mode'] !== ($resolved_post_data['timestamp_mode'] ?? 'device');
+	if ($clock_changed && is_file(gnmi_get_storage_dir().'/device_'.(int)$existing_device['id'].'.sqlite3')) {
+		if ((int)$existing_device['enabled'] || !gnmi_queue_device_empty((int)$existing_device['id'])) {
+			$errors[] = 'Drain all pending readings and pause collection before changing the clock.';
+		}
+	}
 
 	if (!empty($errors)) {
 		// Log validation errors
@@ -482,6 +488,8 @@ function gnmi_process_device_save($host_id) {
 		'tls_override' => sanitize_search_string($_POST['tls_override'] ?? ''),
 		'skip_verify' => isset($_POST['skip_verify']) ? 1 : 0,
 		'tls_cipher_policy' => gnmi_normalize_tls_cipher_policy($_POST['tls_cipher_policy'] ?? 'default'),
+		'graph_step' => (int)($_POST['graph_step'] ?? 0),
+		'timestamp_mode' => $_POST['timestamp_mode'] ?? 'device',
 		'collection_interval' => intval($_POST['collection_interval'] ?? 10),
 		'compatibility_mode' => gnmi_normalize_compatibility_mode($_POST['compatibility_mode'] ?? 'standard'),
 		'encoding' => $resolved_post_data['encoding']
@@ -496,7 +504,7 @@ function gnmi_process_device_save($host_id) {
 			'enabled = ?, hostname = ?, hostname_source = ?, port = ?, username = ?, password = ?, ' .
 			'use_tls = ?, ca_cert_path = ?, client_key_path = ?, ' .
 			'client_cert_path = ?, tls_override = ?, skip_verify = ?, tls_cipher_policy = ?, compatibility_mode = ?, ' .
-			'collection_interval = ?, encoding = ?, modified_on = NOW() ' .
+			'collection_interval = ?, graph_step = ?, timestamp_mode = ?, encoding = ?, modified_on = NOW() ' .
 			'WHERE host_id = ?';
 
 		db_execute_prepared($update_sql, array(
@@ -515,6 +523,8 @@ function gnmi_process_device_save($host_id) {
 			$gnmi_settings['tls_cipher_policy'],
 			$gnmi_settings['compatibility_mode'],
 			$gnmi_settings['collection_interval'],
+			$gnmi_settings['graph_step'],
+			$gnmi_settings['timestamp_mode'],
 			$gnmi_settings['encoding'],
 			$host_id
 		));
@@ -526,6 +536,11 @@ function gnmi_process_device_save($host_id) {
 			false,
 			'gnmi'
 		);
+
+		if ($clock_changed) {
+			db_execute_prepared('UPDATE plugin_gnmi_metrics m JOIN plugin_gnmi_subscriptions s ON m.subscription_id=s.id
+				SET m.approved_interval=0 WHERE s.device_id=?', [$existing_device['id']]);
+		}
 
 		// AFTER update, restart daemon if config changed
 		if (!empty($changed_fields)) {
@@ -550,8 +565,8 @@ function gnmi_process_device_save($host_id) {
 		$insert_sql = 'INSERT INTO plugin_gnmi_devices (' .
 			'host_id, enabled, hostname, hostname_source, port, username, password, ' .
 			'use_tls, ca_cert_path, client_key_path, client_cert_path, tls_override, skip_verify, tls_cipher_policy, compatibility_mode, ' .
-			'collection_interval, encoding, created_on' .
-			') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())';
+			'collection_interval, graph_step, timestamp_mode, encoding, created_on' .
+			') VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())';
 
 		db_execute_prepared($insert_sql, array(
 			$gnmi_settings['host_id'],
@@ -570,6 +585,8 @@ function gnmi_process_device_save($host_id) {
 			$gnmi_settings['tls_cipher_policy'],
 			$gnmi_settings['compatibility_mode'],
 			$gnmi_settings['collection_interval'],
+			$gnmi_settings['graph_step'],
+			$gnmi_settings['timestamp_mode'],
 			$gnmi_settings['encoding']
 		));
 
@@ -761,7 +778,36 @@ function gnmi_render_device_form_section($host_id, $gnmi_settings = [], $metric_
 
 	<tr class="gnmi-setting-row" style="<?php echo $gnmi_display; ?>">
 		<td class="textEditTitle" style="padding-left: 30px;">
-			<label for="collection_interval">Collection Interval (seconds)</label>
+			<label for="collection_interval">Requested gNMI sample interval</label>
+		</td>
+		<td>
+			<select name="collection_interval" id="collection_interval">
+			<?php foreach ([5,10] as $interval) { ?>
+				<option value="<?= $interval ?>" <?= (int)($gnmi_settings['collection_interval'] ?? 10) === $interval ? 'selected' : '' ?>><?= $interval ?> seconds</option>
+			<?php } ?>
+			</select>
+			<span class="textInfo">Independent of graph resolution and Cacti polling.</span>
+		</td>
+	</tr>
+	<tr class="gnmi-setting-row" style="<?= $gnmi_display ?>">
+		<td class="textEditTitle" style="padding-left: 30px;"><label for="graph_step">Graph resolution</label></td>
+		<td>
+			<select name="graph_step" id="graph_step">
+			<?php foreach ([0,10,15,30,60] as $step) { ?>
+				<option value="<?= $step ?>" <?= (int)($gnmi_settings['graph_step'] ?? 0) === $step ? 'selected' : '' ?>><?= $step ?: 'Inherit ' . gnmi_graph_setting('gnmi_graph_step', 10) ?> seconds</option>
+			<?php } ?>
+			</select>
+			<span class="textInfo">Applies at the first source on each subscription. Existing sources and partners retain their profile.</span>
+		</td>
+	</tr>
+	<tr class="gnmi-setting-row" style="<?= $gnmi_display ?>">
+		<td class="textEditTitle" style="padding-left: 30px;"><label for="timestamp_mode">Reading timestamp</label></td>
+		<td>
+			<select name="timestamp_mode" id="timestamp_mode">
+				<option value="device">Device (UTC)</option>
+				<option value="receipt" <?= ($gnmi_settings['timestamp_mode'] ?? '') === 'receipt' ? 'selected' : '' ?>>Local receipt time</option>
+			</select>
+			<span class="textInfo">Use receipt time only for unreliable device clocks. Changes require requalification.</span>
 		</td>
 		<td>
 			<input type="number" id="collection_interval" name="collection_interval"

@@ -14,6 +14,7 @@ define('POLLER_VERBOSITY_LOW', 1);
 define('POLLER_VERBOSITY_MEDIUM', 2);
 
 $config = array('base_path' => dirname(__DIR__, 3));
+$config['poller_id'] = 1;
 $mode = 'lock_failure';
 $calls = array();
 
@@ -33,6 +34,8 @@ function db_fetch_assoc($sql) {
 }
 
 function db_fetch_cell($sql) {
+	if (strpos($sql, 'gnmi_queue_installation')!==false) return str_repeat('a',32);
+	if (strpos($sql, 'information_schema.columns')!==false) return 11;
 	return 0;
 }
 

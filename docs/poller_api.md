@@ -1,4 +1,7 @@
-# Poller Bridge API
+# Poller Bridge API (legacy snapshots)
+
+The current Cacti poller uses the [persistent telemetry queue](queue.md).
+The following reference applies only to standalone legacy fixtures.
 
 This document describes the calling convention for `plugins/gnmi/scripts/gnmi_poller_bridge.py`, the bridge between daemon JSON storage and Cacti data source updates.
 

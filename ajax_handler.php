@@ -79,6 +79,10 @@ try {
 		POLLER_VERBOSITY_DEBUG
 	);
 
+	if (!gnmi_queue_active() || (int)db_fetch_cell_prepared('SELECT poller_id FROM host WHERE id=?', [(int)($_POST['host_id'] ?? 0)])!==1) {
+		gnmi_emit_ajax_result(['success' => false, 'status' => 404, 'code' => 'target_unavailable', 'message' => 'Target not found or permission denied.']);
+		exit;
+	}
 	gnmi_emit_ajax_result(gnmi_dispatch_management_action($_POST));
 } catch (Throwable $error) {
 	$action = isset($_POST['action']) && is_string($_POST['action']) ? $_POST['action'] : 'unknown';

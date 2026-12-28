@@ -4,8 +4,8 @@ gNMI Daemon - Maintains persistent gNMI subscriptions for Cacti plugin.
 
 This daemon:
 - Maintains a persistent gNMI subscription to a single device
-- Samples telemetry every 5 seconds internally
-- Buffers samples and writes to JSON storage every 10 seconds
+- Requests samples at the configured interval
+- Commits notifications to SQLite and publishes separate JSON health
 - Provides health check mechanism for Cacti poller hook
 - Handles reconnection with exponential backoff
 - Polls database for configuration changes
@@ -16,7 +16,7 @@ Usage:
     gnmi_daemon.py --device-id <id> --check-health
 
 Architecture:
-    gNMI Device (5s) → Daemon (buffer) → JSON (10s) → Poller Bridge → Cacti → RRD
+    gNMI device → daemon → SQLite → Cacti poller → verified RRD
 """
 
 import argparse
@@ -440,6 +440,8 @@ class GNMIDaemon:
         self.pid_lock_file = self.storage_dir / f".device_{device_id}.pid.lock"
         self._pid_lock_handle = None
         self.subscription_probe_timeout = 10.0
+        self.queue = None
+        self.health_thread = None
 
         # State management
         self.running = False
@@ -583,6 +585,15 @@ class GNMIDaemon:
                 "metric_groups": metric_groups if metric_groups else {},
                 "samples_history": self.sample_buffer.get_samples_history_by_instance(),
             }
+
+            if self.queue is not None:
+                storage_data.pop('samples_history')
+                storage_data.pop('metric_groups')
+                try:
+                    storage_data['queue'] = self.queue.summary()
+                except Exception:
+                    storage_data['queue'] = {'status': 'error', 'sources': []}
+                storage_data['sample_interval'] = self.config['sample_interval']
 
             # Atomic write: temp file + rename
             with tempfile.NamedTemporaryFile(
@@ -860,6 +871,45 @@ class GNMIDaemon:
                         pass
         return rejected
 
+    def queue_notification(self, prefix, updates, timestamp):
+        # Route each leaf independently. Prefix and leaf may each contain part
+        # of the interface key. Reject mismatched keys instead of guessing.
+        receipt = time.time_ns()
+        fields = []
+        for item in updates:
+            if not isinstance(item, dict) or 'path' not in item:
+                continue
+            path = item['path'] or ''
+            keys = {_extract_instance_id(p) for p in (prefix, path, prefix + '/' + path)}
+            keys.discard('default')
+            if not keys:
+                keys.add('default')
+            instances = {self._instance_lookup.get(k) for k in keys}
+            if len(instances) != 1 or None in instances:
+                self.unmatched_instance_count += 1
+                continue
+            instance = instances.pop()
+            mapping = self._subscription_by_instance[instance]['field_mapping']
+            for leaf, value in _flatten_telemetry_update(path, item.get('val')).items():
+                if leaf in mapping:
+                    fields.append((instance, mapping[leaf], value))
+        if not fields:
+            return True
+        if not self.queue.ingest(fields, timestamp, receipt):
+            self.connection_status = 'paused'
+            self.write_storage()
+            logger.error('Queue unavailable. Pausing intake and preserving pending readings.')
+            return False
+        self.sample_count += 1
+        self.last_sample_time = time.time()
+        self.maybe_log_collection_summary()
+        return True
+
+    def queue_health(self):
+        while not self.shutdown_event.is_set():
+            self.write_storage()
+            self.shutdown_event.wait(5)
+
     def connect_and_subscribe(self) -> bool:
         """
         Establish gNMI connection and start subscription.
@@ -934,10 +984,14 @@ class GNMIDaemon:
             self._instance_lookup = {}
             for sub in active_config_subscriptions:
                 canonical = sub['instance']
+                if self.queue is not None and canonical in self._subscription_by_instance:
+                    raise ValueError('ambiguous subscription instance')
                 self._subscription_by_instance[canonical] = sub
-                self._instance_lookup[canonical] = canonical
-                derived = _extract_instance_id(sub['path'])
-                self._instance_lookup[derived] = canonical
+                for key in (canonical, _extract_instance_id(sub['path'])):
+                    if self.queue is not None and self._instance_lookup.get(key, canonical) != canonical:
+                        self._instance_lookup[key] = None
+                    else:
+                        self._instance_lookup[key] = canonical
             # Drop per-instance buffers whose subscriptions no longer exist.
             self.sample_buffer.evict_missing(self._subscription_by_instance.keys())
 
@@ -992,7 +1046,10 @@ class GNMIDaemon:
                             f"DEBUG: Update list length: {len(update_list)}, timestamp: {timestamp}, prefix={prefix!r}"
                         )
 
-                        if update_list:
+                        if update_list and self.queue is not None:
+                            if not self.queue_notification(prefix, update_list, timestamp):
+                                return False
+                        elif update_list:
                             instance = self._match_instance(prefix, update_list)
                             if instance is None:
                                 self.unmatched_instance_count += 1
@@ -1134,7 +1191,26 @@ class GNMIDaemon:
         logger.info(f"Daemon starting for device {self.device_id}")
 
         try:
+            if self.config.get('queue_enabled'):
+                if __package__:
+                    from .gnmi_queue import DeviceQueue
+                else:
+                    from gnmi_queue import DeviceQueue
+                if int(self.config['device_id']) != self.device_id:
+                    raise ValueError('collector identity mismatch')
+                self.queue = DeviceQueue(self.storage_dir, self.config)
+                self.health_thread = Thread(target=self.queue_health, daemon=True)
+                self.health_thread.start()
             while self.running and not self.shutdown_event.is_set():
+                if self.queue is not None:
+                    try:
+                        if not self.queue.recover():
+                            self.shutdown_event.wait(5)
+                            continue
+                    except Exception:
+                        self.connection_status = 'paused'
+                        self.shutdown_event.wait(5)
+                        continue
                 # Attempt connection
                 success = self.connect_and_subscribe()
 
@@ -1192,6 +1268,12 @@ class GNMIDaemon:
             self.write_storage()  # Empty metric_groups; status fields still update
         except Exception as e:
             logger.error(f"Error updating final status: {e}")
+
+        if self.health_thread is not None:
+            self.health_thread.join()
+        if self.queue is not None:
+            self.queue.close()
+            self.queue = None
 
         # Finish the log while this process still owns the device lock.
         # A line written after unlock can land in the next collector's file.

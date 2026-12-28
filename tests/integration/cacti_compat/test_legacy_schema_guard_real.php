@@ -85,6 +85,13 @@ function guard_real_run_case($table, $create_sql, $insert_sql, $marker) {
 }
 
 guard_real_run_case(
+	'plugin_gnmi_metrics',
+	'CREATE TABLE plugin_gnmi_metrics (id INT PRIMARY KEY, subscription_id INT NOT NULL)',
+	'INSERT INTO plugin_gnmi_metrics VALUES (1, 77)',
+	'prior subscription-based installation'
+);
+
+guard_real_run_case(
 	'plugin_gnmi_device_metrics',
 	'CREATE TABLE plugin_gnmi_device_metrics (id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, sentinel VARCHAR(32) NOT NULL) ENGINE=InnoDB',
 	"INSERT INTO plugin_gnmi_device_metrics (sentinel) VALUES ('device-metrics-fixture')",

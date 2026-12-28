@@ -8,6 +8,7 @@ if (!defined('CACTI_VERSION')) {
 }
 
 require_once __DIR__ . '/access.php';
+require_once __DIR__ . '/queue_status.php';
 
 /**
  * Execute a dashboard action only for an authorized, CSRF-protected POST.
@@ -45,7 +46,7 @@ function gnmi_process_dashboard_action($action, $device_id = 0) {
 		);
 	}
 
-	if ($action === 'restart') {
+	if ($action === 'restart' || $action === 'approve_interval') {
 		if ((!is_string($device_id) && !is_int($device_id))
 			|| filter_var($device_id, FILTER_VALIDATE_INT, array('options' => array('min_range' => 1))) === false) {
 			return array(
@@ -65,6 +66,12 @@ function gnmi_process_dashboard_action($action, $device_id = 0) {
 				'level' => MESSAGE_LEVEL_ERROR);
 		}
 
+		if ($action === 'approve_interval') {
+			$ok = gnmi_queue_approve((int)$device_id, $_POST['review'] ?? null);
+			return ['success'=>$ok, 'level'=>$ok ? MESSAGE_LEVEL_INFO : MESSAGE_LEVEL_ERROR,
+				'message'=>$ok ? 'Resolution acknowledged. Delivery checks still apply.' :
+				'Approval unavailable. Check permissions and refresh the timing report.'];
+		}
 		if (!gnmi_restart_daemon($device)) {
 			return array(
 				'success' => false,

@@ -1,5 +1,24 @@
 # gNMI Plugin — Manual Test Plan
 
+## Queue release checks
+
+Run the matrix and fault tests in `tests/test_persistent_queue.py`. Compare
+RRDtool rates and UNKNOWN masks against independent uninterrupted files.
+Use the package harness on Cacti 1.2.25 and 1.2.31 for fresh installation,
+real queue delivery, graph metadata, HTTP access control and uninstall.
+The standalone legacy bridge tests are regression controls only.
+
+On a disposable clone, use `python tests/integration/queue_benchmark.py --devices 30 --interfaces 48`
+for a synthetic component benchmark. Repeat with 24 interfaces and five-second
+samples. Add `--bridge` to include PHP dispatch, cursor persistence and worker
+startup. That benchmark times a complete pass, even across the 30-second hook
+target. It excludes Cacti queries and collector management. Record file creation
+separately from steady-state writes. Test the full
+scheduler with 30 live sessions, a six-hour outage, six hours of catch-up and
+a 72-hour soak. Require no unaccounted inputs or impact on unrelated polling.
+See [queue operations](queue.md) before starting.
+
+
 A manual validation checklist for the gNMI Telemetry plugin, covering typical
 user flows and error scenarios. Run it after a fresh install or before a release.
 
@@ -45,7 +64,7 @@ defined by this test plan.
 | 2.3 | Add metrics (e.g. `in-octets`, `out-octets`) | Metrics saved with sanitized `cacti_field_name`s; RRD types as chosen |
 | 2.4 | Wait one poller cycle, check daemon | `gnmi_daemon_ctl.py health --device-id <id>` → `running: true`, `status: connected` |
 | 2.5 | Inspect JSON storage | `storage/device_<id>.json` updates every collection interval; instance-keyed `metric_groups` present |
-| 2.6 | Run the bridge manually for a data source | Outputs `field:value` pairs with real, non-`U` values |
+| 2.6 | Check queue details after qualification | Verified RRD time advances and pending count drops |
 
 ---
 
@@ -85,7 +104,7 @@ defined by this test plan.
 | 5.2 | **Unreachable device** | Use a bad IP or block the gNMI port | Connection times out; exponential backoff (1→60 s) visible in `device_<id>.log`; dashboard flags device; other devices keep collecting |
 | 5.3 | **Wrong port** | Point to a closed/non-gNMI port | gRPC connect failure logged; no telemetry; device flagged; recovers automatically when corrected |
 | 5.4 | **Malformed / unsupported path** | Subscribe to a path the device rejects | Subscription error logged; that subscription yields no data; valid subscriptions on the device still work |
-| 5.5 | **Stale data** | Pause/kill the daemon process, leave the device enabled | Bridge stops emitting fresh values (outputs `U`/nothing past staleness threshold ≈ 2× poller interval); dashboard data-freshness flags stale; daemon auto-restarts next cycle |
+| 5.5 | **Stale data** | Interrupt the stream without killing the process | The source warns while the process remains alive. Previously committed readings still drain. |
 | 5.6 | **Invalid config input** | Submit empty hostname, port out of 1–65535, interval out of 5–300, or a path with no `/` | Server-side validation rejects with a user-visible message; nothing persisted; no daemon started for invalid data |
 | 5.7 | **Counter reset / wrap** | Clear counters on the device (or observe a 32-bit wrap) | COUNTER DS handles wrap; no sustained NaN spike on the graph after the fix for instance-keyed buffering |
 | 5.8 | **Certificate mismatch (TLS)** | Use a CA/`tls_override` that doesn't match the device cert | TLS handshake failure logged clearly; device flagged; resolves when cert/override corrected (`skip_verify` only as a lab workaround) |

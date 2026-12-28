@@ -5,7 +5,12 @@ $tables = true;
 $stopped = array();
 $inside_lock_status = null;
 $locked = false;
-function db_fetch_cell($sql) { return $GLOBALS['status']; }
+$config = ['poller_id'=>1];
+function db_fetch_cell($sql) {
+    if (strpos($sql,'gnmi_queue_installation')!==false) return str_repeat('a',32);
+    if (strpos($sql,'information_schema.columns')!==false) return 11;
+    return $GLOBALS['status'];
+}
 function db_fetch_assoc($sql) {
     if (strpos($sql, 'SHOW TABLES') === 0) {
         return $GLOBALS['tables'] ? array(array('table'=>'present')) : array();
@@ -28,6 +33,10 @@ function check_disable($condition, $message) {
 gnmi_stop_disabled_plugin_daemons();
 check_disable(!$locked && !$stopped, 'Enabled plugin collectors are untouched');
 $status = 4;
+$config['poller_id'] = 2;
+gnmi_stop_disabled_plugin_daemons();
+check_disable(!$locked && !$stopped, 'Remote invocation leaves collectors untouched');
+$config['poller_id'] = 1;
 gnmi_stop_disabled_plugin_daemons();
 check_disable($locked && $stopped === array(12,34), 'Disabled plugin stops all collectors under the poller lock');
 $stopped = array();
