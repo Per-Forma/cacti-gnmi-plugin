@@ -31,11 +31,11 @@ function gnmi_bridge_diagnostic($category) {
 }
 
 /** Argument arrays and separate private pipes: never put credentials in argv or logs. */
-function gnmi_run_bridge(array $command, $payload, $target) {
+function gnmi_run_bridge(array $command, $payload, $target, $max_input = 65536) {
     $end = min($target, gnmi_bridge_now() + 5);
     $result = ['exit_code'=>-1,'stdout'=>'','category'=>'execution','phase'=>'execution'];
     if ($end - gnmi_bridge_now() < .2) { $result['category']='deferred'; return $result; }
-    if (!function_exists('proc_open') || !is_string($payload) || strlen($payload)>65536) {
+    if (!function_exists('proc_open') || !is_string($payload) || strlen($payload)>$max_input) {
         $result['phase']='configuration';
         return $result;
     }
@@ -112,6 +112,7 @@ function gnmi_run_bridge(array $command, $payload, $target) {
 class GnmiBridgeMaintenanceException extends RuntimeException {}
 function gnmi_bridge_cursor_stat($path) {
     clearstatcache(true,$path);
+    if (!file_exists($path) && !is_link($path)) return false;
     $stat=@lstat($path);
     if($stat!==false && (($stat['mode']&0170000)!==0100000 || $stat['nlink']!==1)) throw new GnmiBridgeMaintenanceException();
     return $stat;

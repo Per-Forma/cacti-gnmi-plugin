@@ -15,7 +15,7 @@ include_once(__DIR__ . '/include/dashboard_actions.php');
 
 // Let Cacti invalidate stale user/group/settings caches before diagnostics.
 // This also keeps each dashboard's registered view realm independent.
-if (!function_exists('api_plugin_user_realm_auth') || !api_plugin_user_realm_auth(basename(__FILE__))) {
+if (!gnmi_queue_active() || !function_exists('api_plugin_user_realm_auth') || !api_plugin_user_realm_auth(basename(__FILE__))) {
 	http_response_code(403);
 	exit('Access denied');
 }

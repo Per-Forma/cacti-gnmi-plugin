@@ -86,7 +86,7 @@ def main():
     device = {**host, 'device_id': fixture['device_id']}
     password = os.environ['CACTI_ADMIN_PASSWORD']
     anonymous = Session(args.url)
-    probes = ('storage/install-probe.json','certs/install-probe.key','logs/install-probe.log')
+    probes = ('storage/install-probe.sqlite3','storage/install-probe.sqlite3-shm','storage/install-probe.sqlite3-wal','storage/.tmp_device_test.json','storage/install-probe.json','certs/install-probe.key','logs/install-probe.log')
     for probe in probes:
         status, body, _ = anonymous.request('plugins/gnmi/runtime/' + probe)
         assert status in (403,404) and 'gnmi-install-probe' not in body, 'Runtime probe disclosed'

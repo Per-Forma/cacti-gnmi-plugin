@@ -11,27 +11,18 @@ dashboard visits do not install packages into a protected deployment.
 
 ## Overview
 
-The gNMI daemon maintains persistent gNMI subscriptions for high-frequency telemetry collection. It runs as a long-lived background process per device, continuously streaming data and writing to JSON storage for Cacti's poller to read.
+Each enabled, provisioned device has a collector. It requests a five- or
+ten-second sample interval. This interval is independent of the Cacti poller interval.
+Each notification commits to a protected local SQLite queue. Atomic JSON
+reports connection state and delivery progress. Follow the
+[persistent queue guide](../docs/queue.md) for timing, capacity and rollback.
+The daemon does not reload configuration in place. The poller restarts it
+for binding and connection changes.
 
----
-
-## Architecture
-
-```
-gNMI Device (5s) → Daemon (buffer) → JSON Storage (10s) → Poller Bridge → Cacti → RRD
-```
-
-### Key Features
-
-- **Persistent Subscriptions:** Maintains 24/7 connection to gNMI device
-- **Sample Buffering:** Collects samples every 5 seconds. The buffer holds `ceil((poller_interval * 1.5) / sample_interval)` samples per instance, clamped to 4–120.
-- **10-Second Writes:** Writes to JSON storage every 10 seconds. This interval is independent of the Cacti poller interval.
-- **Exponential Backoff:** Auto-reconnect with 1s, 2s, 4s, 8s... max 60s delays
-- **Health Monitoring:** PID files and health check for poller hook
-- **Graceful Shutdown:** Handles SIGTERM/SIGINT, flushes buffers
-- **Config changes:** The daemon does not reload configuration in place. The Cacti poller writes a new config file and restarts the collector.
-
----
+The standalone snapshot fixture uses `ceil((poller_interval * 1.5) / sample_interval)`
+clamped to 4–120 samples. The installed plugin uses SQLite exclusively.
+The standalone examples below omit the generated queue identities and
+must never be used to start a second collector on a managed device.
 
 ## Components
 

@@ -5,6 +5,13 @@
  * Provides metadata and installation hooks required by the Cacti plugin framework.
  */
 
+require_once __DIR__ . '/include/queue.php';
+require_once __DIR__ . '/include/queue_profiles.php';
+
+function plugin_gnmi_check_config() {
+	return gnmi_queue_identity() !== '' && gnmi_queue_schema_ready();
+}
+
 function plugin_gnmi_version() {
 	return array(
 		'name'        => 'gNMI Telemetry',
@@ -37,6 +44,7 @@ function plugin_init_gnmi() {
 	global $plugin_hooks;
 
 	// Register hooks via plugin_hooks array
+	$plugin_hooks['config_settings']['gnmi'] = 'gnmi_config_settings';
 	$plugin_hooks['config_arrays']['gnmi'] = 'gnmi_config_arrays';
 	$plugin_hooks['poller_bottom']['gnmi'] = 'gnmi_poller_bottom';
 	$plugin_hooks['top_header_tabs']['gnmi'] = 'gnmi_show_tab';
@@ -71,7 +79,7 @@ function gnmi_stop_disabled_plugin_daemons() {
 	global $config;
 	// Do not use Cacti's cached plugin status: it predates this request's action.
 	$status = db_fetch_cell("SELECT status FROM plugin_config WHERE directory = 'gnmi'");
-	if ((int)$status !== 4 || !gnmi_poller_tables_available()) {
+	if ((int)$status !== 4 || !gnmi_poller_tables_available() || !gnmi_queue_local_owner() || !plugin_gnmi_check_config()) {
 		return;
 	}
 	if (!function_exists('gnmi_stop_daemon')) {
@@ -80,10 +88,10 @@ function gnmi_stop_disabled_plugin_daemons() {
 	gnmi_with_poller_exclusive_lock(function () {
 		// Serialize with an in-flight poller and recheck after obtaining the lock.
 		$status = db_fetch_cell("SELECT status FROM plugin_config WHERE directory = 'gnmi'");
-		if ((int)$status !== 4 || !gnmi_poller_tables_available()) {
+		if ((int)$status !== 4 || !gnmi_poller_tables_available() || !gnmi_queue_local_owner() || !plugin_gnmi_check_config()) {
 			return;
 		}
-		foreach (db_fetch_assoc('SELECT id FROM plugin_gnmi_devices') as $device) {
+		foreach (db_fetch_assoc('SELECT d.id FROM plugin_gnmi_devices d JOIN host h ON h.id=d.host_id WHERE h.poller_id=1') as $device) {
 			if (!gnmi_stop_daemon((int)$device['id'])) {
 				cacti_log('gNMI: Failed to stop collector after plugin disable', false, 'PLUGIN');
 			}
@@ -108,7 +116,7 @@ function gnmi_poller_tables_available() {
  * Poller bottom hook - manages daemon lifecycle and collects telemetry for all enabled gNMI devices.
  *
  * Called by Cacti poller every N seconds (configured in Settings → Poller).
- * For gNMI plugin, recommend 10-second interval for high-frequency telemetry.
+ * Replay follows the current scheduler. Graph resolution is independent.
  *
  * This hook:
  * - Queries database for all enabled gNMI devices
@@ -133,7 +141,7 @@ function gnmi_poller_bottom() {
 	// Cacti removes registered hooks after plugin_gnmi_uninstall() returns. A
 	// cron poll can therefore enter this callback during that short teardown
 	// window. Exit cleanly instead of querying tables that are being removed.
-	if (!gnmi_poller_tables_available()) {
+	if (!gnmi_poller_tables_available() || !gnmi_queue_active()) {
 		cacti_log('gNMI: Skipping poller hook because plugin tables are unavailable', false, 'POLLER', POLLER_VERBOSITY_LOW);
 		return;
 	}
@@ -176,7 +184,7 @@ function gnmi_poller_bottom() {
 		// Uninstall uses the same lock and may have removed tables while this
 		// poller was waiting. Recheck inside the critical section using the
 		// uncached probe before issuing any plugin-table query.
-		if (!gnmi_poller_tables_available()) {
+		if (!gnmi_poller_tables_available() || !gnmi_queue_active()) {
 			cacti_log('gNMI: Skipping poller hook because plugin tables became unavailable', false, 'POLLER', POLLER_VERBOSITY_LOW);
 			return;
 		}
@@ -265,6 +273,12 @@ function plugin_gnmi_install() {
 	// Include functions.php for helper functions like gnmi_get_storage_dir()
 	include_once($config['base_path'] . '/plugins/gnmi/include/functions.php');
 
+	$conflicts = gnmi_queue_conflicts(true);
+	if ($conflicts) {
+		cacti_log('gNMI installation blocked by ' . implode(', ', $conflicts), false, 'INSTALL');
+		return false;
+	}
+
 	// Fresh-install runtime hardening: create the protected runtime tree before
 	// registering hooks or creating schema.  If this fails, block installation
 	// rather than allowing credentials/runtime files to fall back to public paths.
@@ -279,6 +293,7 @@ function plugin_gnmi_install() {
 	// api_plugin_hook() does not run poller/UI hooks until the plugin is enabled in Console.
 	// Enabling the plugin runs api_plugin_enable_hooks(), which sets all gnmi hooks to status=1.
 	$hooks = array(
+		array('hook' => 'config_settings', 'function' => 'gnmi_config_settings'),
 		array('hook' => 'config_arrays', 'function' => 'gnmi_register_shutdown_guard'),
 		array('hook' => 'poller_bottom', 'function' => 'gnmi_poller_bottom'),
 		array('hook' => 'device_edit_pre_bottom', 'function' => 'gnmi_extend_device_edit_form'),
@@ -334,7 +349,10 @@ function plugin_gnmi_install() {
 		`tls_override` varchar(255) COMMENT 'Override server name for certificate validation (lab environments)',
 		`skip_verify` boolean NOT NULL DEFAULT FALSE COMMENT 'Skip TLS certificate verification (NOT recommended for production)',
 		`tls_cipher_policy` ENUM('default','legacy_compatibility') NOT NULL DEFAULT 'default' COMMENT 'Per-device gRPC TLS cipher policy',
-		`collection_interval` int(5) unsigned NOT NULL DEFAULT 10 COMMENT 'Collection interval in seconds (must align with Cacti poll interval)',
+		`collection_interval` int(5) unsigned NOT NULL DEFAULT 10 COMMENT 'Requested sample interval in seconds',
+		`graph_step` INT UNSIGNED NOT NULL DEFAULT 0,
+		`timestamp_mode` ENUM('device','receipt') NOT NULL DEFAULT 'device',
+		`queue_bytes` BIGINT UNSIGNED NOT NULL DEFAULT 0,
 		`encoding` varchar(50) NOT NULL DEFAULT 'JSON_IETF' COMMENT 'gNMI encoding format (JSON_IETF, PROTO, etc)',
 		`last_poll_time` timestamp NULL DEFAULT NULL COMMENT 'Last successful poll timestamp',
 		`last_poll_status` varchar(50) NOT NULL DEFAULT 'never' COMMENT 'Status: success, error, never',
@@ -367,6 +385,7 @@ function plugin_gnmi_install() {
 	db_execute("CREATE TABLE IF NOT EXISTS `plugin_gnmi_subscriptions` (
 		`id` INT(11) UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
 		`device_id` INT(11) UNSIGNED NOT NULL COMMENT 'FK to plugin_gnmi_devices.id',
+		`graph_profile_id` INT UNSIGNED NOT NULL DEFAULT 0,
 		`subscription_path` TEXT NOT NULL COMMENT 'gNMI path (e.g., Ciena:cn-if:interface-telemetry-state/...)',
 		`instance_identifier` VARCHAR(100) NOT NULL COMMENT 'Instance name (e.g., ettp-40, eth0, CPU0)',
 		`enabled` BOOLEAN NOT NULL DEFAULT TRUE COMMENT 'Enable/disable this subscription',
@@ -391,7 +410,13 @@ function plugin_gnmi_install() {
 		`metric_name` VARCHAR(255) NOT NULL COMMENT 'Raw metric name from device (e.g., in-octets)',
 		`cacti_field_name` VARCHAR(19) NOT NULL COMMENT 'Sanitized for Cacti/RRD (e.g., in_octets, max 19 chars)',
 		`rrd_type` ENUM('COUNTER', 'GAUGE', 'DERIVE', 'ABSOLUTE') NOT NULL DEFAULT 'COUNTER',
-		`rrd_heartbeat` INT(5) UNSIGNED NOT NULL DEFAULT 600 COMMENT 'Seconds before data marked stale (SQL default 600 = 2x 300s fallback interval; runtime uses gnmi_get_poller_interval() * 2)',
+		`rrd_heartbeat` INT UNSIGNED NOT NULL DEFAULT 15,
+		`heartbeat_explicit` TINYINT UNSIGNED NOT NULL DEFAULT 0,
+		`approved_generation` CHAR(64) DEFAULT NULL,
+		`approved_step` INT UNSIGNED NOT NULL DEFAULT 0,
+		`approved_interval` INT UNSIGNED NOT NULL DEFAULT 0,
+		`approved_at` DATETIME DEFAULT NULL,
+		`approved_by` INT UNSIGNED DEFAULT NULL,
 		`rrd_min` VARCHAR(20) NOT NULL DEFAULT '0' COMMENT 'Minimum value (U for unlimited)',
 		`rrd_max` VARCHAR(20) NOT NULL DEFAULT 'U' COMMENT 'Maximum value (U for unlimited)',
 		`enabled` BOOLEAN NOT NULL DEFAULT TRUE COMMENT 'Enable/disable collection',
@@ -408,6 +433,7 @@ function plugin_gnmi_install() {
 		UNIQUE KEY `uk_subscription_metric` (`subscription_id`, `metric_name`),
 		KEY `idx_enabled` (`enabled`),
 		KEY `idx_datasource_created` (`datasource_created`),
+		KEY `idx_local_source` (`local_data_id`),
 		KEY `idx_metric_graph_key` (`subscription_id`, `metric_graph_key`, `metric_direction`),
 		KEY `idx_discovered` (`discovered`),
 		FOREIGN KEY (`subscription_id`) REFERENCES `plugin_gnmi_subscriptions`(`id`) ON DELETE CASCADE
@@ -519,112 +545,13 @@ function plugin_gnmi_install() {
 	gnmi_apply_tls_cipher_policy_schema();
 	gnmi_apply_schema_34();
 
-	return true;
-}
-
-/**
- * Ensure the gNMI data source profile exists and matches the active poller interval.
- *
- * The profile's RRD step remains 10 seconds for high-resolution storage, but its
- * heartbeat must track the effective Cacti poller interval (`poller_interval * 2`)
- * so profile metadata matches the RRD item heartbeats created by the plugin.
- *
- * @param string $profile_name Data source profile name to create/update.
- * @return int|false Profile ID on success, false on failure.
- */
-function gnmi_ensure_data_source_profile($profile_name = 'gNMI - 10 Second Collection') {
-	global $config;
-
-	if (!function_exists('gnmi_get_poller_interval')) {
-		include_once($config['base_path'] . '/plugins/gnmi/include/functions.php');
+	if (!$profile_id || !$input_id || !$template_id || !gnmi_queue_schema_ready()
+		|| (int)db_fetch_cell("SELECT COUNT(*) FROM plugin_hooks WHERE name='gnmi'") !== count($hooks)
+		|| (int)db_fetch_cell("SELECT COUNT(*) FROM plugin_realms WHERE plugin='gnmi'") < 5) {
+		cacti_log('gNMI installation incomplete. Activation blocked.', false, 'INSTALL');
+		return false;
 	}
-
-	$step = 10;
-	$heartbeat = gnmi_get_poller_interval() * 2;
-
-	$profile = db_fetch_row_prepared(
-		'SELECT id, step, heartbeat FROM data_source_profiles WHERE name = ?',
-		array($profile_name)
-	);
-
-	if (empty($profile)) {
-		$profile_hash = function_exists('generate_hash') ? generate_hash() : md5(uniqid('gnmi_profile_', true));
-		$result = db_execute_prepared(
-			'INSERT INTO data_source_profiles (hash, name, step, heartbeat) VALUES (?, ?, ?, ?)',
-			array($profile_hash, $profile_name, $step, $heartbeat)
-		);
-
-		if ($result === false) {
-			cacti_log('gNMI Plugin: ERROR - SQL INSERT failed while creating data source profile: ' . db_fetch_error(), false, 'INSTALL', POLLER_VERBOSITY_LOW);
-			return false;
-		}
-
-		$profile_id = (int)db_fetch_insert_id();
-		if ($profile_id <= 0) {
-			cacti_log('gNMI Plugin: WARNING - Failed to get profile ID after INSERT', false, 'INSTALL', POLLER_VERBOSITY_LOW);
-			return false;
-		}
-
-		cacti_log("gNMI Plugin: Created data source profile '$profile_name' (ID: $profile_id, heartbeat={$heartbeat}s)", false, 'INSTALL', POLLER_VERBOSITY_MEDIUM);
-	} else {
-		$profile_id = (int)$profile['id'];
-		$current_step = isset($profile['step']) ? (int)$profile['step'] : 0;
-		$current_heartbeat = isset($profile['heartbeat']) ? (int)$profile['heartbeat'] : 0;
-
-		if ($current_step !== $step || $current_heartbeat !== $heartbeat) {
-			db_execute_prepared(
-				'UPDATE data_source_profiles SET step = ?, heartbeat = ? WHERE id = ?',
-				array($step, $heartbeat, $profile_id)
-			);
-			cacti_log("gNMI Plugin: Updated data source profile '$profile_name' heartbeat to {$heartbeat}s", false, 'INSTALL', POLLER_VERBOSITY_MEDIUM);
-		} else {
-			cacti_log("gNMI Plugin: Data source profile '$profile_name' already current", false, 'INSTALL', POLLER_VERBOSITY_MEDIUM);
-		}
-	}
-
-	$consolidation_functions = array(
-		'AVERAGE' => 1,
-		'MIN'     => 2,
-		'MAX'     => 3,
-		'LAST'    => 4
-	);
-
-	foreach ($consolidation_functions as $cf_id) {
-		$exists = db_fetch_cell_prepared(
-			'SELECT COUNT(*) FROM data_source_profiles_cf WHERE data_source_profile_id = ? AND consolidation_function_id = ?',
-			array($profile_id, $cf_id)
-		);
-
-		if ((int)$exists === 0) {
-			db_execute_prepared(
-				'INSERT INTO data_source_profiles_cf (data_source_profile_id, consolidation_function_id) VALUES (?, ?)',
-				array($profile_id, $cf_id)
-			);
-		}
-	}
-
-	$rras = array(
-		array('name' => 'High Resolution (10s for 6h)', 'steps' => 1, 'rows' => 2160, 'timespan' => 21600),
-		array('name' => 'Daily (1 Minute Average)', 'steps' => 6, 'rows' => 1440, 'timespan' => 86400),
-		array('name' => 'Weekly (10 Minute Average)', 'steps' => 60, 'rows' => 1680, 'timespan' => 604800),
-		array('name' => 'Monthly (1 Hour Average)', 'steps' => 360, 'rows' => 744, 'timespan' => 2678400)
-	);
-
-	foreach ($rras as $rra) {
-		$exists = db_fetch_cell_prepared(
-			'SELECT COUNT(*) FROM data_source_profiles_rra WHERE data_source_profile_id = ? AND name = ? AND steps = ? AND `rows` = ? AND timespan = ?',
-			array($profile_id, $rra['name'], $rra['steps'], $rra['rows'], $rra['timespan'])
-		);
-
-		if ((int)$exists === 0) {
-			db_execute_prepared(
-				'INSERT INTO data_source_profiles_rra (data_source_profile_id, name, steps, `rows`, timespan) VALUES (?, ?, ?, ?, ?)',
-				array($profile_id, $rra['name'], $rra['steps'], $rra['rows'], $rra['timespan'])
-			);
-		}
-	}
-
-	return $profile_id;
+	return db_execute_prepared("INSERT INTO settings (name,value) VALUES ('gnmi_queue_installation',?)", [bin2hex(random_bytes(16))]);
 }
 
 /**
@@ -913,7 +840,7 @@ function gnmi_uninstall_collect_resources() {
  * @param array $device_ids Plugin device IDs.
  * @return bool True when every configured daemon stopped successfully.
  */
-function gnmi_uninstall_stop_daemons($device_ids) {
+function gnmi_uninstall_stop_daemons($device_ids, $already_stopped = false) {
 	global $config;
 
 	if (empty($device_ids)) {
@@ -930,7 +857,7 @@ function gnmi_uninstall_stop_daemons($device_ids) {
 	require_once(__DIR__ . '/include/log_retention.php');
 
 	foreach ($device_ids as $device_id) {
-		if (!gnmi_stop_daemon($device_id)) {
+		if (!$already_stopped && !gnmi_stop_daemon($device_id)) {
 			$all_stopped = false;
 			cacti_log("gNMI Plugin: Failed to stop daemon $device_id during uninstall", false, 'INSTALL', POLLER_VERBOSITY_LOW);
 			continue;
@@ -1065,11 +992,11 @@ function gnmi_uninstall_remove_provisioned_metadata() {
 		'SELECT id FROM data_input WHERE name = ?',
 		array('gNMI - Passthrough')
 	);
-	$profile_id = (int)db_fetch_cell_prepared(
-		'SELECT id FROM data_source_profiles WHERE name = ?',
-		array('gNMI - 10 Second Collection')
-	);
-
+	if (!$template_id || !$input_id || $template_id !== (int)gnmi_get_setting_value('gnmi_data_template_id')
+		|| $input_id !== (int)gnmi_get_setting_value('gnmi_data_input_id')) {
+		cacti_log('gNMI uninstall aborted because template or input ownership changed', false, 'INSTALL');
+		return false;
+	}
 	if ($template_id > 0) {
 		$live_template_uses = (int)db_fetch_cell_prepared(
 			'SELECT COUNT(*) FROM data_template_data WHERE data_template_id = ? AND local_data_id > 0',
@@ -1119,22 +1046,9 @@ function gnmi_uninstall_remove_provisioned_metadata() {
 			api_data_input_remove($input_id);
 		}
 
-		if ($profile_id > 0) {
-			$profile_uses = (int)db_fetch_cell_prepared(
-				'SELECT COUNT(*) FROM data_template_data WHERE data_source_profile_id = ?',
-				array($profile_id)
-			);
-			if ($profile_uses !== 0) {
-				throw new RuntimeException('The gNMI data-source profile is still in use');
-			}
-			if (db_execute_prepared('DELETE FROM data_source_profiles_rra WHERE data_source_profile_id = ?', array($profile_id)) === false ||
-				db_execute_prepared('DELETE FROM data_source_profiles_cf WHERE data_source_profile_id = ?', array($profile_id)) === false ||
-				db_execute_prepared('DELETE FROM data_source_profiles WHERE id = ?', array($profile_id)) === false) {
-				throw new RuntimeException('Could not remove the gNMI data-source profile');
-			}
-		}
+		gnmi_remove_owned_profiles();
 
-		if (db_execute("DELETE FROM settings WHERE name LIKE 'gnmi_%'") === false) {
+		if (db_execute("DELETE FROM settings WHERE LEFT(name,5)='gnmi_'") === false) {
 			throw new RuntimeException('Could not remove gNMI settings');
 		}
 
@@ -1168,9 +1082,24 @@ function plugin_gnmi_uninstall() {
 
 	$uninstall_result = false;
 	$lock_acquired = gnmi_with_poller_exclusive_lock(function () use (&$uninstall_result) {
+		if (!gnmi_queue_local_owner() || !plugin_gnmi_check_config()
+			|| (string)db_fetch_cell('SELECT COUNT(*) FROM plugin_gnmi_devices d LEFT JOIN host h ON h.id=d.host_id WHERE h.id IS NULL OR h.poller_id<>1') !== '0') {
+			cacti_log('gNMI uninstall blocked by unverified ownership', false, 'INSTALL');
+			return;
+		}
 		$resources = gnmi_uninstall_collect_resources();
 
-		if (!gnmi_uninstall_stop_daemons($resources['device_ids'])) {
+		foreach ($resources['device_ids'] as $device_id) {
+			if (!gnmi_stop_daemon($device_id)) {
+				cacti_log('gNMI uninstall blocked by running collector', false, 'INSTALL');
+				return;
+			}
+		}
+		if (!gnmi_queue_remove_empty()) {
+			cacti_log('gNMI uninstall blocked. Check for pending readings, active collectors or unverified queues.', false, 'INSTALL');
+			return;
+		}
+		if (!gnmi_uninstall_stop_daemons($resources['device_ids'], true)) {
 			cacti_log('gNMI Plugin: Uninstall aborted because daemon cleanup failed', false, 'INSTALL', POLLER_VERBOSITY_LOW);
 			return;
 		}
@@ -1188,11 +1117,9 @@ function plugin_gnmi_uninstall() {
 		// Drop tables in dependency order (children before parents) to satisfy InnoDB FKs:
 		// device_metrics -> devices + metrics; events -> devices;
 		// metrics (Phase 3.3) -> subscriptions; subscriptions -> devices.
-		db_execute('DROP TABLE IF EXISTS `plugin_gnmi_device_metrics`');
 		db_execute('DROP TABLE IF EXISTS `plugin_gnmi_events`');  // Phase 3.2
 		db_execute('DROP TABLE IF EXISTS `plugin_gnmi_metrics`');
 		db_execute('DROP TABLE IF EXISTS `plugin_gnmi_subscriptions`');  // Phase 3.3, FK to devices
-		db_execute('DROP TABLE IF EXISTS `plugin_gnmi_device_settings`');
 		db_execute('DROP TABLE IF EXISTS `plugin_gnmi_devices`');
 
 		cacti_log('gNMI Plugin: Database tables dropped successfully', false, 'INSTALL', POLLER_VERBOSITY_MEDIUM);
@@ -1206,33 +1133,9 @@ function plugin_gnmi_uninstall() {
 	return $lock_acquired && $uninstall_result;
 }
 
-/**
- * Version upgrade hook - handles schema migrations between versions.
- *
- * Called automatically by Cacti when plugin version changes.
- * Add migration logic here for future schema changes.
- *
- * @return bool Success status
- */
+// No conversion of prior installations, including the earlier public beta.
 function plugin_gnmi_upgrade() {
-	global $config;
-	cacti_log('gNMI: Running upgrade', false, 'UPGRADE', POLLER_VERBOSITY_MEDIUM);
-
-	if (!function_exists('gnmi_get_poller_interval')) {
-		include_once($config['base_path'] . '/plugins/gnmi/include/functions.php');
-	}
-
-	// Keep existing installs aligned with the active Cacti poller interval.
-	gnmi_ensure_data_source_profile();
-
-	// Apply schema additions (idempotent).
-	gnmi_apply_hostname_source_schema();
-	gnmi_apply_compatibility_mode_schema();
-	gnmi_apply_tls_cipher_policy_schema();
-	gnmi_apply_schema_34();
-	gnmi_remove_legacy_subscription_action_hook();
-
-	return true;
+	return plugin_gnmi_check_config();
 }
 
 /**
@@ -1264,6 +1167,7 @@ function gnmi_remove_legacy_subscription_action_hook() {
  * first subsequent edit.
  */
 function gnmi_extend_device_edit_form() {
+	if (!gnmi_queue_active()) return;
 	global $config;
 
 	// Get the host_id from the request variable
@@ -1332,13 +1236,14 @@ function gnmi_extend_device_edit_form() {
  * @param array $args - Array containing 'host_id' key with the device host_id
  */
 function gnmi_save_device_form($args) {
+	if (!gnmi_queue_active()) return $args;
 	global $config;
 
 	// Extract host_id from the args array passed by Cacti's host_save hook
 	$host_id = isset($args['host_id']) ? $args['host_id'] : 0;
 
 	// Skip processing for new devices
-	if ($host_id == 0) {
+	if ($host_id == 0 || (int)db_fetch_cell_prepared('SELECT poller_id FROM host WHERE id=?', [$host_id]) !== 1) {
 		return;
 	}
 

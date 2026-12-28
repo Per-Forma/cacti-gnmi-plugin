@@ -11,6 +11,7 @@ if (!defined('CACTI_VERSION')) {
 }
 
 require_once __DIR__ . '/access.php';
+require_once __DIR__ . '/queue_status.php';
 
 /**
  * Render the main device summary table.
@@ -193,6 +194,8 @@ function gnmi_render_device_detail($device) {
 		: 'gRPC defaults';
 	$html .= '<tr><td><strong>TLS Cipher Policy:</strong></td><td>' . html_escape($tls_policy_label) . '</td></tr>';
 	$html .= '</table>';
+
+	$html .= gnmi_render_queue_status($device);
 
 	// Section 2: Recent Events
 	$html .= '<h4>Recent Events</h4>';

@@ -7,6 +7,9 @@ if (!defined('CACTI_VERSION')) {
 	die('Access denied');
 }
 
+require_once __DIR__ . '/queue.php';
+require_once __DIR__ . '/queue_profiles.php';
+require_once __DIR__ . '/queue_delivery.php';
 require_once __DIR__ . '/access.php';
 require_once __DIR__ . '/poller_bridge.php';
 require_once __DIR__ . '/log_retention.php';
@@ -402,8 +405,7 @@ function gnmi_runtime_directories_ready() {
  * under the plugin storage directory; if the lock is held, skip this cycle (log + return
  * false)—the next poller interval retries.
  *
- * All participating hosts must share the same filesystem path for gnmi storage (local disk
- * or NFS where flock() is coherent across nodes; otherwise the lock will not serialize).
+ * The queue and lifecycle lock are local to the authorized single collector.
  *
  * @param callable $fn Code to run (typically wraps gnmi_manage_daemons()).
  * @param string|null $lock_path Absolute lock file path, or null for default
@@ -1176,10 +1178,10 @@ function gnmi_get_passthrough_data_input_id() {
 	}
 
 	$hash = generate_hash();
-	$input_string = 'python3 <path_cacti>/plugins/gnmi/scripts/gnmi_poller_bridge.py --local-data-id <local_data_id>';
+	// Passive input. Cacti must not schedule a separate script on a cache rebuild.
 	$created = db_execute_prepared(
-		'INSERT INTO data_input (hash, name, input_string, type_id) VALUES (?, ?, ?, 1)',
-		array($hash, GNMI_DATA_INPUT_NAME, $input_string)
+		"INSERT INTO data_input (hash, name, input_string, type_id) VALUES (?, ?, '', 0)",
+		array($hash, GNMI_DATA_INPUT_NAME)
 	);
 
 	if ($created === false) {
@@ -1267,14 +1269,6 @@ function gnmi_get_passthrough_data_template_id() {
 		return null;
 	}
 
-	$profile_id = db_fetch_cell_prepared(
-		"SELECT id FROM data_source_profiles WHERE name = 'gNMI - 10 Second Collection'"
-	);
-	if (empty($profile_id)) {
-		cacti_log('gNMI: ERROR - 10-second data source profile missing while creating template', false, 'INSTALL');
-		return null;
-	}
-
 	$template_data = db_fetch_row_prepared(
 		'SELECT id, data_source_path
 		 FROM data_template_data
@@ -1286,6 +1280,10 @@ function gnmi_get_passthrough_data_template_id() {
 	$expected_data_source_path = '<path_rra>/|host_id|/|local_data_id|.rrd';
 
 	if (empty($template_data)) {
+		$layout = gnmi_default_layout();
+		if (!$layout || !($profile_id = gnmi_ensure_data_source_profile($layout))) {
+			return null;
+		}
 		$name_pattern = '|host_description| - gNMI - |query_instance| - |gnmi_metric_set|';
 		db_execute_prepared(
 			"INSERT INTO data_template_data (
@@ -1294,7 +1292,7 @@ function gnmi_get_passthrough_data_template_id() {
 				t_active, active, t_rrd_step, rrd_step,
 				t_data_source_profile_id, data_source_profile_id
 			) VALUES (
-				0, 0, ?, ?, '', ?, ?, ?, '', 'on', '', ?, '', ?
+				0, 0, ?, ?, '', ?, ?, ?, '', '', 'on', ?, 'on', ?
 			)",
 			array(
 				$current,
@@ -1302,7 +1300,7 @@ function gnmi_get_passthrough_data_template_id() {
 				$name_pattern,
 				$name_pattern,
 				$expected_data_source_path,
-				10,
+				$layout['step'],
 				$profile_id
 			)
 		);
@@ -1411,43 +1409,26 @@ function gnmi_build_daemon_config($device_id) {
 		return false;
 	}
 
-	// Phase 3.3: Get subscriptions from database
-	$subscriptions = db_fetch_assoc_prepared(
-		'SELECT * FROM plugin_gnmi_subscriptions
-		 WHERE device_id = ? AND enabled = 1',
-		array($device_id)
-	);
-
-	if (empty($subscriptions)) {
-		cacti_log("gNMI: No enabled subscriptions for device $device_id", false, 'POLLER', POLLER_VERBOSITY_LOW);
-		return false;
-	}
-
-	// Build subscription list with metrics
+	$bindings = gnmi_queue_bindings((int)$device_id);
+	if (!$bindings) return false;
+	$hours = gnmi_graph_setting('gnmi_queue_hours', 6);
+	$bytes = gnmi_queue_reserve($device, count($bindings), $hours);
+	if (!$bytes) return false;
 	$subscription_configs = [];
-	foreach ($subscriptions as $sub) {
-		$metrics = db_fetch_assoc_prepared(
-			'SELECT metric_name, cacti_field_name, rrd_type
-			 FROM plugin_gnmi_metrics
-			 WHERE subscription_id = ? AND enabled = 1',
-			array($sub['id'])
-		);
-
-		if (empty($metrics)) {
-			continue; // Skip subscriptions with no metrics
-		}
-
-		$subscription_configs[] = [
-			'path' => $sub['subscription_path'],
-			'instance' => $sub['instance_identifier'],
-			'metrics' => array_column($metrics, 'metric_name'),
-			'field_mapping' => array_column($metrics, 'cacti_field_name', 'metric_name')
+	foreach ($bindings as $b) {
+		$key = $b['subscription_id'];
+		$subscription_configs[$key] ??= [
+			'subscription_id'=>$key, 'path'=>$b['subscription_path'], 'instance'=>$b['instance'],
+			'metrics'=>[], 'field_mapping'=>[], 'bindings'=>[]
 		];
-	}
-
-	if (empty($subscription_configs)) {
-		cacti_log("gNMI: No subscriptions with metrics for device $device_id", false, 'POLLER', POLLER_VERBOSITY_LOW);
-		return false;
+		$subscription_configs[$key]['metrics'][] = $b['metric'];
+		$subscription_configs[$key]['field_mapping'][$b['metric']] = $b['field'];
+		$subscription_configs[$key]['bindings'][] = [
+			'metric_id'=>$b['metric_id'], 'local_data_id'=>$b['id'], 'field'=>$b['field'],
+			'step'=>$b['step'], 'heartbeat'=>$b['heartbeat'], 'rrd_type'=>$b['type'],
+			'explicit_heartbeat'=>(bool)$b['explicit'], 'generation'=>$b['generation'],
+			'approved_interval'=>$b['approved']
+		];
 	}
 
 	// Build full daemon config
@@ -1474,12 +1455,14 @@ function gnmi_build_daemon_config($device_id) {
 		'tls_override' => !empty($device['tls_override']) ? $device['tls_override'] : '',
 		'encoding' => $device['encoding'],
 		'subscription_mode' => 'STREAM',
-		'sample_interval' => 5,
+		'sample_interval' => (int)$device['collection_interval'],
+		'queue_enabled' => true, 'collector_id' => 1, 'installation_id' => gnmi_queue_identity(),
+		'queue_hours' => $hours, 'queue_bytes' => $bytes, 'timestamp_mode' => $device['timestamp_mode'],
 		'collection_interval' => (int)$device['collection_interval'],
 		// Interval-aware values: daemon uses these to size buffers and detect staleness
 		'poller_interval' => gnmi_get_poller_interval(),
 		'staleness_threshold' => gnmi_get_poller_interval() * 2,
-		'subscriptions' => $subscription_configs  // NEW: dynamic subscriptions
+		'subscriptions' => array_values($subscription_configs)
 	];
 }
 
@@ -1653,6 +1636,18 @@ function gnmi_cleanup_orphans($manual = false, &$result = null) {
 
 		cacti_log("gNMI: Cleaning orphan - device_id=$device_id PID=$pid reason=$reason", false, 'POLLER', POLLER_VERBOSITY_MEDIUM);
 
+		// A stale PID can refer to an unrelated service. Never signal it
+		// without a matching collector command and the same storage root.
+		if ($pid > 0 && posix_kill($pid, 0)) {
+			$args = explode("\0", (string)@file_get_contents("/proc/$pid/cmdline"));
+			$storage_index = array_search('--storage-dir', $args, true);
+			$device_index = array_search('--device-id', $args, true);
+			if (!in_array(__DIR__.'/../scripts/gnmi_daemon.py', $args, true)
+				&& !in_array(dirname(__DIR__).'/scripts/gnmi_daemon.py', $args, true)) continue;
+			if ($storage_index === false || ($args[$storage_index+1] ?? '') !== $storage_dir
+				|| $device_index === false || (int)($args[$device_index+1] ?? 0) !== (int)$device_id) continue;
+		}
+
 		// Kill process if it exists
 		// Use numeric signal values for compatibility with PHP web context (SIGTERM/SIGKILL constants
 		// are only available when pcntl extension is loaded, which is CLI-only in most setups)
@@ -1811,6 +1806,9 @@ function gnmi_check_subscription_config_changed($device_id, $db_subscriptions = 
 			// No subscriptions in DB - if daemon has subscriptions on disk, that's a change
 			return !empty($disk_config['subscriptions']);
 		}
+		foreach (['installation_id','queue_hours','queue_bytes','timestamp_mode'] as $option) {
+			if (($disk_config[$option] ?? null) !== $db_config[$option]) return true;
+		}
 		$db_subscriptions = $db_config['subscriptions'] ?? [];
 	}
 
@@ -1857,6 +1855,8 @@ function gnmi_check_subscription_config_changed($device_id, $db_subscriptions = 
  */
 function gnmi_manage_daemons($collection_target = null) {
 	global $config;
+	if (!gnmi_queue_active()) return;
+	$collection_target = gnmi_bridge_target($collection_target, gnmi_get_poller_interval());
 
 	// Load status_functions so gnmi_log_event() is available during poller cycles
 	$status_functions_path = $config['base_path'] . '/plugins/gnmi/include/status_functions.php';
@@ -1877,8 +1877,21 @@ function gnmi_manage_daemons($collection_target = null) {
 	gnmi_cleanup_orphans();
 
 	// STEP 2: Get all enabled gNMI devices
-	$devices = db_fetch_assoc('SELECT * FROM plugin_gnmi_devices WHERE enabled = 1');
+	$last = gnmi_graph_setting('gnmi_lifecycle_cursor', 0);
+	$devices = db_fetch_assoc_prepared('SELECT d.* FROM plugin_gnmi_devices d JOIN host h ON h.id=d.host_id
+		WHERE d.enabled=1 AND h.poller_id=1 ORDER BY d.id<=?,d.id', [$last]);
+	$lifecycle_end = gnmi_bridge_now() + max(0, ($collection_target - gnmi_bridge_now()) * .30);
 
+	// A reassignment invalidates local authority. Freeze collection but
+	// keep the local database, bindings and RRD state for operator review.
+	$foreign = db_fetch_assoc('SELECT d.id FROM plugin_gnmi_devices d JOIN host h ON h.id=d.host_id
+		WHERE d.enabled=1 AND h.poller_id<>1');
+	foreach ($foreign ?: [] as $row) {
+		$id = (int)$row['id'];
+		if (is_file(gnmi_get_storage_dir()."/device_$id.pid")) gnmi_stop_daemon($id);
+		db_execute_prepared("UPDATE plugin_gnmi_devices SET last_poll_status='error',
+			last_error_message='Collector assignment changed. Pending readings retained.' WHERE id=?", [$id]);
+	}
 	if (empty($devices)) {
 		cacti_log("gNMI: No enabled devices found", false, 'POLLER', POLLER_VERBOSITY_LOW);
 		return; // No devices to manage
@@ -1886,48 +1899,19 @@ function gnmi_manage_daemons($collection_target = null) {
 
 	cacti_log("gNMI: Found " . count($devices) . " enabled device(s)", false, 'POLLER', POLLER_VERBOSITY_LOW);
 
-	// $python_bin already validated above
-	$script_path = $config['base_path'] . '/plugins/gnmi/scripts';
-	$daemon_ctl = $script_path . '/gnmi_daemon_ctl.py';
-
+	$GLOBALS['gnmi_lifecycle_target'] = $lifecycle_end;
 	foreach ($devices as $device) {
+		if (gnmi_bridge_now() >= $lifecycle_end) break;
 		$device_id = $device['id'];
+		gnmi_set_setting_value('gnmi_lifecycle_cursor', (int)$device_id);
 		$storage_dir = gnmi_get_storage_dir();
 		$logs_dir = gnmi_get_logs_dir();
 
-		// Check daemon health
-		$health_cmd = escapeshellarg($python_bin) . " " . escapeshellarg($daemon_ctl) .
-			" health --device-id " . escapeshellarg($device_id) .
-			" --storage-dir " . escapeshellarg($storage_dir) .
-			" --log-dir " . escapeshellarg($logs_dir) .
-			" --staleness-threshold " . escapeshellarg(gnmi_get_poller_interval() * 2) .
-			" 2>&1";
-		$health_output = shell_exec($health_cmd);
-
-		// Add null check before json_decode
-		if (empty($health_output)) {
-			cacti_log("gNMI: No output from health check for device $device_id", false, 'POLLER', POLLER_VERBOSITY_DEBUG);
+		// Stream silence is independent of liveness. Only an absent or
+		// positively invalid collector PID warrants a new startup.
+		$pid = gnmi_validate_pid_file($device_id, "$storage_dir/device_{$device_id}.pid", false);
+		if ($pid['status'] !== 'valid') {
 			gnmi_start_daemon($device);
-			continue;
-		}
-
-		$health = json_decode($health_output, true);
-
-		// Add validation after decode
-		if ($health === null || !is_array($health)) {
-			cacti_log("gNMI: Invalid health response for device $device_id: $health_output", false, 'POLLER', POLLER_VERBOSITY_LOW);
-			gnmi_start_daemon($device);
-			continue;
-		}
-
-		// Now safe to check array keys
-		if (!isset($health['running']) || !$health['running']) {
-			cacti_log("gNMI: Starting daemon for device $device_id ({$device['hostname']})", false, 'POLLER', POLLER_VERBOSITY_MEDIUM);
-			gnmi_start_daemon($device);
-		} elseif (isset($health['stale']) && $health['stale']) {
-			// Data is stale, restart daemon
-			cacti_log("gNMI: Restarting daemon for device $device_id (stale data)", false, 'POLLER', POLLER_VERBOSITY_MEDIUM);
-			gnmi_restart_daemon($device);
 		} elseif (gnmi_check_subscription_config_changed($device_id)) {
 			// Subscription/metric config changed in DB since daemon started
 			cacti_log("gNMI: Restarting daemon for device $device_id (subscription config changed)", false, 'POLLER', POLLER_VERBOSITY_MEDIUM);
@@ -1935,6 +1919,7 @@ function gnmi_manage_daemons($collection_target = null) {
 		}
 	}
 
+	unset($GLOBALS['gnmi_lifecycle_target']);
 	// After managing daemons, collect telemetry data
 	gnmi_collect_telemetry($collection_target);
 }
@@ -1957,6 +1942,7 @@ function gnmi_start_daemon(array $device) {
 		cacti_log("gNMI: Not starting collector for disabled device $device_id", false, 'POLLER', POLLER_VERBOSITY_LOW);
 		return false;
 	}
+	if (!gnmi_queue_local_device((int)$device_id)) return false;
 
 	$python_bin = gnmi_get_python_binary();
 	if ($python_bin === false) {
@@ -1992,14 +1978,12 @@ function gnmi_start_daemon(array $device) {
 		return false;
 	}
 
-	$config_json = json_encode($daemon_config);
-	$config_arg = escapeshellarg($config_json);
-	$storage_dir = gnmi_get_storage_dir();
-	$logs_dir = gnmi_get_logs_dir();
-
-	// Start daemon
-	$start_cmd = escapeshellarg($python_bin) . " " . escapeshellarg($daemon_ctl) . " start --device-id " . escapeshellarg($device_id) . " --config " . $config_arg . " --storage-dir " . escapeshellarg($storage_dir) . " --log-dir " . escapeshellarg($logs_dir) . " 2>&1";
-	$output = shell_exec($start_cmd);
+	// Keep credentials and large interface inventories out of argv.
+	$target = $GLOBALS['gnmi_lifecycle_target'] ?? (gnmi_bridge_now()+5);
+	$run = gnmi_run_bridge([$python_bin, $daemon_ctl, 'start', '--device-id', (string)$device_id,
+		'--config', '-', '--storage-dir', gnmi_get_storage_dir(), '--log-dir', gnmi_get_logs_dir()],
+		json_encode($daemon_config), $target, 2097152);
+	$output = $run['stdout'];
 
 	// Add null check before strpos
 	if (empty($output)) {
@@ -2044,6 +2028,7 @@ function gnmi_restart_daemon(array $device) {
 		cacti_log("gNMI: Not starting collector for disabled device $device_id", false, 'POLLER', POLLER_VERBOSITY_LOW);
 		return false;
 	}
+	if (!gnmi_queue_local_device((int)$device_id)) return false;
 
 	if (gnmi_daemon_start_is_pending(gnmi_get_storage_dir(), $device_id)) {
 		cacti_log("gNMI: Collector start already pending for device $device_id", false, 'POLLER', POLLER_VERBOSITY_DEBUG);
@@ -2064,18 +2049,21 @@ function gnmi_restart_daemon(array $device) {
 	$daemon_config = gnmi_build_daemon_config($device_id);
 
 	if ($daemon_config === false) {
-		cacti_log("gNMI: Cannot restart daemon for device $device_id - no enabled subscriptions", false, 'POLLER', POLLER_VERBOSITY_LOW);
+		// Retire a stale subscription set only after a successful DB read
+		// positively confirms that there is no enabled binding.
+		$count = db_fetch_cell_prepared('SELECT COUNT(*) FROM plugin_gnmi_subscriptions s
+			JOIN plugin_gnmi_metrics m ON m.subscription_id=s.id AND m.enabled=1
+			WHERE s.device_id=? AND s.enabled=1 AND m.local_data_id>0', [$device_id]);
+		if ((string)$count === '0') gnmi_stop_daemon($device_id);
 		return false;
 	}
 
-	$config_json = json_encode($daemon_config);
-	$config_arg = escapeshellarg($config_json);
-	$storage_dir = gnmi_get_storage_dir();
-	$logs_dir = gnmi_get_logs_dir();
-
-	// Restart daemon
-	$restart_cmd = escapeshellarg($python_bin) . " " . escapeshellarg($daemon_ctl) . " restart --device-id " . escapeshellarg($device_id) . " --config " . $config_arg . " --storage-dir " . escapeshellarg($storage_dir) . " --log-dir " . escapeshellarg($logs_dir) . " 2>&1";
-	$output = shell_exec($restart_cmd);
+	// Keep credentials and large interface inventories out of argv.
+	$target = $GLOBALS['gnmi_lifecycle_target'] ?? (gnmi_bridge_now()+5);
+	$run = gnmi_run_bridge([$python_bin, $daemon_ctl, 'restart', '--device-id', (string)$device_id,
+		'--config', '-', '--storage-dir', gnmi_get_storage_dir(), '--log-dir', gnmi_get_logs_dir()],
+		json_encode($daemon_config), $target, 2097152);
+	$output = $run['stdout'];
 
 	if (empty($output)) {
 		return false;
@@ -2805,192 +2793,22 @@ function gnmi_create_data_sources_for_subscription($subscription_id) {
 		return false;
 	}
 
-	// Get device and Cacti host_id
-	$device = db_fetch_row_prepared(
-		'SELECT * FROM plugin_gnmi_devices WHERE id = ?',
-		array($subscription['device_id'])
-	);
-
-	if (!$device || !$device['host_id']) {
-		cacti_log("gNMI: Device {$subscription['device_id']} has no host_id", false, 'PLUGIN');
-		return false;
-	}
-
-	$host_id = $device['host_id'];
-
-	// Get all enabled metrics that need data sources (per-metric architecture)
-	$metrics_needing_ds = db_fetch_assoc_prepared("
-		SELECT id, metric_name, cacti_field_name, rrd_type, rrd_heartbeat, rrd_min, rrd_max, local_data_id
-		FROM plugin_gnmi_metrics
-		WHERE subscription_id = ?
-		AND enabled = 1
-		AND (local_data_id IS NULL OR datasource_created = 0)",
-		array($subscription_id)
-	);
-
-	if (empty($metrics_needing_ds)) {
-		// Check if any metrics exist at all (for backwards compatibility)
-		$existing_ds = db_fetch_cell_prepared(
-			'SELECT local_data_id FROM plugin_gnmi_metrics
-			 WHERE subscription_id = ? AND local_data_id IS NOT NULL LIMIT 1',
-			array($subscription_id)
-		);
-		if ($existing_ds) {
-			cacti_log("gNMI: All metrics already have data sources for subscription $subscription_id", false, 'PLUGIN', POLLER_VERBOSITY_DEBUG);
-			return $existing_ds;
+	// Use one provisioning path for both manual and automatic requests.
+	$first = false;
+	foreach (gnmi_get_subscription_metrics($subscription_id, true) as $metric) {
+		$id = gnmi_create_data_source_for_metric($metric['id']);
+		if (!$id) {
+			return false;
 		}
-		cacti_log("gNMI: No enabled metrics needing data sources for subscription $subscription_id", false, 'PLUGIN');
-		return false;
+		$first = $first ?: $id;
 	}
-
-	// Batch creation: create one new data_local for all enabled metrics in the subscription.
-	$template_id = gnmi_get_passthrough_data_template_id();
-	$data_input_id = gnmi_get_passthrough_data_input_id();
-	if (empty($template_id) || empty($data_input_id)) {
-		cacti_log('gNMI: Missing passthrough template/data input metadata', false, 'PLUGIN');
-		return false;
-	}
-
-	$profile_id = db_fetch_cell("
-		SELECT id FROM data_source_profiles
-		WHERE name = 'gNMI - 10 Second Collection'
-	");
-	if (!$profile_id) {
-		cacti_log("gNMI: 10-second profile not found", false, 'PLUGIN');
-		return false;
-	}
-
-	// Batch creation: all enabled metrics share one new data_local
-	$metrics = gnmi_get_subscription_metrics($subscription_id, true);
-	if (empty($metrics)) {
-		cacti_log("gNMI: No enabled metrics for subscription $subscription_id", false, 'PLUGIN');
-		return false;
-	}
-
-	$display_name = sprintf('gNMI - %s', $subscription['instance_identifier']);
-	if (strlen($display_name) > 250) {
-		$display_name = substr($display_name, 0, 250);
-	}
-
-	$local_insert = db_execute_prepared(
-		"INSERT INTO data_local (host_id, data_template_id, snmp_query_id, snmp_index, orphan)
-		 VALUES (?, ?, 0, '', 0)",
-		array($host_id, $template_id)
-	);
-	if (!$local_insert) {
-		cacti_log("gNMI: Failed to create data_local", false, 'PLUGIN');
-		return false;
-	}
-
-	$data_local_id = (int)db_fetch_insert_id();
-	$rrd_path = sprintf('<path_rra>/%d/%d.rrd', $host_id, $data_local_id);
-
-	$template_data_insert = db_execute_prepared(
-		"INSERT INTO data_template_data (
-			local_data_template_data_id, local_data_id, data_template_id, data_input_id,
-			t_name, name, name_cache, data_source_path,
-			t_active, active, t_rrd_step, rrd_step,
-			t_data_source_profile_id, data_source_profile_id
-		) VALUES (
-			0, ?, ?, ?, '', ?, ?, ?, '', 'on', '', ?, '', ?
-		)",
-		array(
-			$data_local_id,
-			$template_id,
-			$data_input_id,
-			$display_name,
-			$display_name,
-			$rrd_path,
-			10,
-			$profile_id
-		)
-	);
-
-	if (!$template_data_insert) {
-		db_execute_prepared('DELETE FROM data_local WHERE id = ?', array($data_local_id));
-		cacti_log("gNMI: Failed to create data_template_data", false, 'PLUGIN');
-		return false;
-	}
-
-	$data_template_data_id = (int)db_fetch_insert_id();
-	$metric_set = gnmi_detect_metric_set($metrics);
-	$metric_set = $metric_set ?: 'custom';
-
-	$metadata_values = array(
-		'device_id' => $device['id'],
-		'subscription_id' => $subscription_id,
-		'instance_identifier' => $subscription['instance_identifier'],
-		'metric_set' => $metric_set
-	);
-
-	foreach ($metadata_values as $field_name => $field_value) {
-		$field_id = gnmi_get_data_input_field_id($data_input_id, $field_name);
-		if ($field_id) {
-			db_execute_prepared(
-				"REPLACE INTO data_input_data (data_input_field_id, data_template_data_id, t_value, value)
-				 VALUES (?, ?, '', ?)",
-				array($field_id, $data_template_data_id, $field_value)
-			);
-		}
-	}
-
-	$created_count = 0;
-	foreach ($metrics_needing_ds as $metric) {
-		$hash = function_exists('generate_hash') ? generate_hash() : md5(uniqid('gnmi_rrd_', true));
-		$insert_rrd = db_execute_prepared(
-			"INSERT INTO data_template_rrd (
-				hash, local_data_template_rrd_id, local_data_id, data_template_id,
-				t_rrd_maximum, rrd_maximum, t_rrd_minimum, rrd_minimum,
-				t_rrd_heartbeat, rrd_heartbeat, t_data_source_type_id, data_source_type_id,
-				t_data_source_name, data_source_name, t_data_input_field_id, data_input_field_id
-			) VALUES (
-				?, 0, ?, ?, '', ?, '', ?, '', ?, '', ?, '', ?, '', 0
-			)",
-			array(
-				$hash,
-				$data_local_id,
-				$template_id,
-				$metric['rrd_max'],
-				$metric['rrd_min'],
-				$metric['rrd_heartbeat'],
-				gnmi_get_rrd_type_id($metric['rrd_type']),
-				$metric['cacti_field_name']
-			)
-		);
-
-		if ($insert_rrd) {
-			gnmi_update_metric($metric['id'], array(
-				'local_data_id' => $data_local_id,
-				'datasource_created' => true
-			));
-			$created_count++;
-		} else {
-			cacti_log("gNMI: Failed to create RRD item for {$metric['metric_name']}", false, 'PLUGIN');
-		}
-	}
-
-	if ($created_count === 0) {
-		// Total failure - cleanup
-		db_execute_prepared('DELETE FROM data_template_rrd WHERE local_data_id = ?', array($data_local_id));
-		db_execute_prepared('DELETE FROM data_template_data WHERE local_data_id = ?', array($data_local_id));
-		db_execute_prepared('DELETE FROM data_local WHERE id = ?', array($data_local_id));
-		cacti_log("gNMI: Failed to create any RRD items", false, 'PLUGIN');
-		return false;
-	}
-
-
-
-	cacti_log("gNMI: Created data source $data_local_id with $created_count metrics for subscription $subscription_id", false, 'PLUGIN');
-
-	return $data_local_id;
+	return $first;
 }
 
 /**
- * Create a Cacti data source for a single metric.
- *
  * Each metric gets its own data_local, data_template_data, data_template_rrd row, and RRD
  * file under Cacti's normal RRA layout. Telemetry is written by the poller_bottom hook via
- * gnmi_poller_bridge.py (no poller_item rows for gNMI passthrough collection).
+ * gnmi_queue_delivery.py (no poller_item rows for gNMI passthrough collection).
  *
  * @param int $metric_id The metric ID from plugin_gnmi_metrics
  * @return int|false The data_local_id on success, false on failure
@@ -3005,7 +2823,7 @@ function gnmi_create_data_source_for_metric($metric_id) {
 
 	// Get metric details with subscription and device info
 	$metric = db_fetch_row_prepared("
-		SELECT m.*, s.device_id, s.instance_identifier, d.host_id, d.hostname
+		SELECT m.*, s.device_id, s.instance_identifier, s.graph_profile_id, d.host_id, d.hostname, d.graph_step
 		FROM plugin_gnmi_metrics m
 		JOIN plugin_gnmi_subscriptions s ON m.subscription_id = s.id
 		JOIN plugin_gnmi_devices d ON s.device_id = d.id
@@ -3015,6 +2833,11 @@ function gnmi_create_data_source_for_metric($metric_id) {
 
 	if (empty($metric)) {
 		cacti_log("gNMI: Metric $metric_id not found", false, 'PLUGIN');
+		return false;
+	}
+
+	if (!gnmi_queue_local_device((int)$metric['device_id'])) {
+		cacti_log("gNMI: Cannot provision nonlocal metric $metric_id", false, 'PLUGIN');
 		return false;
 	}
 
@@ -3038,12 +2861,10 @@ function gnmi_create_data_source_for_metric($metric_id) {
 		return false;
 	}
 
-	$profile_id = db_fetch_cell("
-		SELECT id FROM data_source_profiles
-		WHERE name = 'gNMI - 10 Second Collection'
-	");
-	if (!$profile_id) {
-		cacti_log("gNMI: 10-second profile not found", false, 'PLUGIN');
+	$profile_id = (int)$metric['graph_profile_id'];
+	$layout = $profile_id ? gnmi_owned_layout($profile_id) : gnmi_default_layout($metric['graph_step']);
+	if (!$layout || (!$profile_id && !($profile_id = gnmi_ensure_data_source_profile($layout)))) {
+		cacti_log("gNMI: Missing or conflicting graph profile for metric $metric_id", false, 'PLUGIN');
 		return false;
 	}
 
@@ -3059,61 +2880,64 @@ function gnmi_create_data_source_for_metric($metric_id) {
 		$metric['cacti_field_name']
 	);
 
-	// 1. Create data_local entry
-	db_execute_prepared(
-		"INSERT INTO data_local (host_id, data_template_id, snmp_query_id, snmp_index, orphan)
-		 VALUES (?, ?, 0, '', 0)",
-		array($host_id, $template_id)
-	);
-	$data_local_id = db_fetch_insert_id();
-
-	if (!$data_local_id) {
-		cacti_log("gNMI: Failed to create data_local for metric $metric_id", false, 'PLUGIN');
+	// Serialize competing manual/poller requests. Pin the graph profile only
+	// when the first source commits. Later metrics inherit the same profile.
+	if (!db_execute('START TRANSACTION')) {
 		return false;
 	}
+	try {
+		$locked = db_fetch_row_prepared(
+			'SELECT s.graph_profile_id, m.local_data_id FROM plugin_gnmi_subscriptions s
+			 JOIN plugin_gnmi_metrics m ON m.subscription_id = s.id
+			 WHERE s.id = ? AND m.id = ? AND s.device_id = ? FOR UPDATE',
+			[$metric['subscription_id'], $metric_id, $metric['device_id']]
+		);
+		if (!$locked || ((int)$locked['graph_profile_id'] && (int)$locked['graph_profile_id'] !== $profile_id)) {
+			throw new RuntimeException();
+		}
+		if ($locked['local_data_id']) {
+			db_execute('ROLLBACK');
+			return (int)$locked['local_data_id'];
+		}
+		if (!db_execute_prepared('UPDATE plugin_gnmi_subscriptions SET graph_profile_id = ? WHERE id = ?', [$profile_id, $metric['subscription_id']])
+			|| !db_execute_prepared("INSERT INTO data_local (host_id, data_template_id, snmp_query_id, snmp_index, orphan)
+				 VALUES (?, ?, 0, '', 0)", [$host_id, $template_id])) {
+			throw new RuntimeException();
+		}
+		$data_local_id = (int)db_fetch_insert_id();
+		$rrd_path = sprintf('<path_rra>/%d/%d.rrd', $host_id, $data_local_id);
+		$root = !empty($config['rra_path']) ? $config['rra_path'] : $config['base_path'] . '/rra';
+		$path = str_replace('<path_rra>', $root, $rrd_path);
+		if (!$data_local_id || file_exists($path) || is_link($path) || is_link(dirname($path))) {
+			throw new RuntimeException();
+		}
 
-	// 2. Create data_template_data entry
-	$rrd_path = sprintf('<path_rra>/%d/%d.rrd', $host_id, $data_local_id);
-	db_execute_prepared(
-		"INSERT INTO data_template_data (
-			local_data_template_data_id, local_data_id, data_template_id, data_input_id,
-			t_name, name, data_source_path, t_active, active, t_rrd_step, rrd_step,
-			t_data_source_profile_id, data_source_profile_id, name_cache
-		) VALUES (0, ?, ?, ?, '', ?, ?, '', 'on', '', 10, '', ?, ?)",
-		array($data_local_id, $template_id, $data_input_id, $ds_name, $rrd_path, $profile_id, $ds_name)
-	);
-
-	// 3. Create single data_template_rrd entry (one RRD item per metric)
-	$hash = function_exists('generate_hash') ? generate_hash() : md5(uniqid('gnmi_rrd_', true));
-	$rrd_max = isset($metric['rrd_max']) ? $metric['rrd_max'] : 'U';
-	$rrd_min = isset($metric['rrd_min']) ? $metric['rrd_min'] : '0';
-	$rrd_heartbeat = isset($metric['rrd_heartbeat']) ? $metric['rrd_heartbeat'] : gnmi_get_poller_interval() * 2;
-	$rrd_type = isset($metric['rrd_type']) ? $metric['rrd_type'] : 'COUNTER';
-
-	db_execute_prepared(
-		"INSERT INTO data_template_rrd (
-			hash, local_data_template_rrd_id, local_data_id, data_template_id,
-			t_rrd_maximum, rrd_maximum, t_rrd_minimum, rrd_minimum,
-			t_rrd_heartbeat, rrd_heartbeat, t_data_source_type_id, data_source_type_id,
-			t_data_source_name, data_source_name, t_data_input_field_id, data_input_field_id
-		) VALUES (?, 0, ?, ?, '', ?, '', ?, '', ?, '', ?, '', ?, '', 0)",
-		array(
-			$hash,
-			$data_local_id,
-			$template_id,
-			$rrd_max,
-			$rrd_min,
-			$rrd_heartbeat,
-			gnmi_get_rrd_type_id($rrd_type),
-			$metric['cacti_field_name']
-		)
-	);
-
-	// 4. Update metric with data source link
-	gnmi_update_metric($metric_id, array(
-		'local_data_id' => $data_local_id,
-		'datasource_created' => true
-	));
+		// Inactive means excluded from Cacti native polling, including after cache rebuild.
+		if (!db_execute_prepared("INSERT INTO data_template_data (
+				local_data_template_data_id, local_data_id, data_template_id, data_input_id,
+				t_name, name, data_source_path, t_active, active, t_rrd_step, rrd_step,
+				t_data_source_profile_id, data_source_profile_id, name_cache
+			) VALUES (0, ?, ?, ?, '', ?, ?, '', '', 'on', ?, 'on', ?, ?)",
+			[$data_local_id, $template_id, $data_input_id, $ds_name, $rrd_path, $layout['step'], $profile_id, $ds_name])) {
+			throw new RuntimeException();
+		}
+		if (!db_execute_prepared("INSERT INTO data_template_rrd (
+				hash, local_data_template_rrd_id, local_data_id, data_template_id,
+				t_rrd_maximum, rrd_maximum, t_rrd_minimum, rrd_minimum,
+				t_rrd_heartbeat, rrd_heartbeat, t_data_source_type_id, data_source_type_id,
+				t_data_source_name, data_source_name, t_data_input_field_id, data_input_field_id
+			) VALUES (?, 0, ?, ?, '', ?, '', ?, 'on', ?, '', ?, '', ?, '', 0)",
+			[bin2hex(random_bytes(16)), $data_local_id, $template_id, $metric['rrd_max'] ?? 'U',
+			 $metric['rrd_min'] ?? '0', $metric['rrd_heartbeat'], gnmi_get_rrd_type_id($metric['rrd_type']), $metric['cacti_field_name']])
+			|| !gnmi_update_metric($metric_id, ['local_data_id' => $data_local_id, 'datasource_created' => true])
+			|| !db_execute('COMMIT')) {
+			throw new RuntimeException();
+		}
+	} catch (Throwable $e) {
+		db_execute('ROLLBACK');
+		cacti_log("gNMI: Failed to bind source for metric $metric_id. Check profile, paths and ownership.", false, 'PLUGIN');
+		return false;
+	}
 
 	cacti_log("gNMI: Created data source $data_local_id for metric {$metric['cacti_field_name']} (metric_id=$metric_id)", false, 'PLUGIN');
 
@@ -3866,11 +3690,13 @@ function gnmi_get_integrity_graph_template_id($metric_graph_key) {
  *
  * @return int Number of data sources created
  */
-function gnmi_auto_create_missing_data_sources() {
+function gnmi_auto_create_missing_data_sources($until = INF) {
 	// Find subscriptions with auto_create_datasources enabled that need data sources
 	$subscriptions = db_fetch_assoc("
 		SELECT s.id, s.device_id, s.instance_identifier
 		FROM plugin_gnmi_subscriptions s
+		JOIN plugin_gnmi_devices d ON s.device_id=d.id AND d.enabled=1
+		JOIN host h ON h.id=d.host_id AND h.poller_id=1
 		WHERE s.enabled = 1
 		AND s.auto_create_datasources = 1
 		AND EXISTS (
@@ -3888,6 +3714,7 @@ function gnmi_auto_create_missing_data_sources() {
 
 	$created_count = 0;
 	foreach ($subscriptions as $sub) {
+		if (gnmi_bridge_now() >= $until) break;
 		cacti_log("gNMI: Auto-creating missing data source for subscription {$sub['id']} (poller hook check)", false, 'POLLER', POLLER_VERBOSITY_LOW);
 		$data_local_id = gnmi_create_data_sources_for_subscription($sub['id']);
 
@@ -4511,7 +4338,7 @@ function gnmi_attach_integrity_metrics_to_graph($subscription_id, $graph_key, $g
  *
  * @return int Number of graphs created
  */
-function gnmi_auto_create_missing_graphs() {
+function gnmi_auto_create_missing_graphs($until = INF) {
 	// Failsafe: column may not exist on very old installs
 	$cols = db_fetch_assoc('DESCRIBE plugin_gnmi_metrics');
 	if (!is_array($cols)) return 0;
@@ -4524,6 +4351,8 @@ function gnmi_auto_create_missing_graphs() {
 		SELECT m.id
 		FROM plugin_gnmi_metrics m
 		JOIN plugin_gnmi_subscriptions s ON m.subscription_id = s.id
+		JOIN plugin_gnmi_devices d ON s.device_id=d.id AND d.enabled=1
+		JOIN host h ON h.id=d.host_id AND h.poller_id=1
 		WHERE s.enabled = 1 AND s.auto_create_graphs = 1 AND m.enabled = 1
 		  AND m.local_data_id IS NOT NULL
 		  AND (m.graph_local_id IS NULL OR m.graph_created = 0)
@@ -4533,6 +4362,7 @@ function gnmi_auto_create_missing_graphs() {
 
 	$created = 0;
 	foreach ($metrics as $m) {
+		if (gnmi_bridge_now() >= $until) break;
 		$result = gnmi_create_graph_for_metric((int)$m['id']);
 		if ($result !== false) $created++;
 	}
@@ -4543,18 +4373,6 @@ function gnmi_auto_create_missing_graphs() {
 	return $created;
 }
 
-/**
- * Collect gNMI telemetry data for all enabled devices and write directly to RRD files.
- *
- * This function is called by gnmi_manage_daemons() via the poller_bottom hook.
- * For each enabled gNMI device, it:
- * 1. Calls the poller bridge script with device-specific parameters
- * 2. Parses the output (format: "field:value field:value ...")
- * 3. Creates RRD files if they don't exist
- * 4. Writes data directly to RRD files using rrdtool update
- *
- * @return bool Success status
- */
 function gnmi_collect_telemetry($inherited_target = null) {
     global $config;
     $target = gnmi_bridge_target($inherited_target, gnmi_get_poller_interval());
@@ -4573,84 +4391,13 @@ function gnmi_collect_telemetry($inherited_target = null) {
         cacti_log('gNMI: configuration: '.gnmi_bridge_diagnostic('execution'), false, 'POLLER', POLLER_VERBOSITY_LOW);
         return false;
     }
-    $template_id = gnmi_get_passthrough_data_template_id();
-    if (empty($template_id)) return false;
-    if (gnmi_bridge_now() >= $target) return $defer();
-    gnmi_auto_create_missing_data_sources();
-    if (gnmi_bridge_now() >= $target) return $defer();
-    gnmi_auto_create_missing_graphs();
-    if (gnmi_bridge_now() >= $target) return $defer();
-    $pairs = db_fetch_assoc_prepared("SELECT gd.id AS device_id, dl.id AS local_data_id, dtd.name AS data_source_label
-        FROM plugin_gnmi_devices gd
-        INNER JOIN data_local dl ON dl.host_id=gd.host_id
-        INNER JOIN data_template_data dtd ON dtd.local_data_id=dl.id
-        WHERE gd.enabled=1 AND dl.data_template_id=?
-        GROUP BY gd.id, dl.id, dtd.name", [$template_id]);
-    if (gnmi_bridge_now() >= $target) return $defer();
-    if (empty($pairs)) return true;
-    $storage_dir = gnmi_get_storage_dir();
-    try {
-        $cursor = gnmi_bridge_cursor_read($storage_dir);
-        if (!is_writable($storage_dir)) throw new GnmiBridgeMaintenanceException();
-        $pairs = gnmi_bridge_order_pairs($pairs, $cursor);
-    } catch (GnmiBridgeMaintenanceException $error) {
-        cacti_log('gNMI: '.gnmi_bridge_diagnostic('maintenance'), false, 'POLLER', POLLER_VERBOSITY_LOW);
-        return false;
-    }
-    try {
-        $payload = json_encode(gnmi_export_database_config(), JSON_THROW_ON_ERROR);
-    } catch (Throwable $error) {
-        $category = $error instanceof GnmiDatabaseConfigException ? $error->category : 'configuration';
-        cacti_log('gNMI: configuration: '.gnmi_bridge_diagnostic($category), false, 'POLLER', POLLER_VERBOSITY_LOW);
-        return false;
-    }
-    if (gnmi_bridge_now() >= $target) return $defer();
-    $python = gnmi_get_python_binary();
-    $script = $config['base_path'].'/plugins/gnmi/scripts/gnmi_poller_bridge.py';
-    if ($python === false || !is_executable($python) || !is_readable($script)) {
-        cacti_log('gNMI: configuration: '.gnmi_bridge_diagnostic('execution'), false, 'POLLER', POLLER_VERBOSITY_LOW);
-        return false;
-    }
-    $poll_results = [];
-    foreach ($pairs as $pair) {
-        if ($target - gnmi_bridge_now() < .2) { $defer(); break; }
-        $device_id = (int)$pair['device_id'];
-        $local_data_id = (int)$pair['local_data_id'];
-        $result = gnmi_run_bridge([$python, $script, '--device-id', (string)$device_id,
-            '--local-data-id', (string)$local_data_id, '--storage-dir', $storage_dir,
-            '--database-config-stdin', '--staleness-threshold', (string)(gnmi_get_poller_interval()*2),
-            '--output-history'], $payload, $target);
-        if ($result['category'] === 'deferred') { $defer(); break; }
-        $poll_results[$device_id] = $poll_results[$device_id] ?? false;
-        try {
-            gnmi_bridge_cursor_write($storage_dir, [$device_id, $local_data_id]);
-        } catch (GnmiBridgeMaintenanceException $error) {
-            cacti_log('gNMI: '.gnmi_bridge_diagnostic('maintenance'), false, 'POLLER', POLLER_VERBOSITY_LOW);
-            break;
-        }
-        if ($result['exit_code'] !== 0) {
-            if ($result['exit_code'] !== 2) {
-                cacti_log("gNMI: bridge device=$device_id data_source=$local_data_id phase=".$result['phase'].': '.
-                    gnmi_bridge_diagnostic($result['category']), false, 'POLLER', POLLER_VERBOSITY_LOW);
-            }
-            // Configuration/connection failures are shared; retry on the next normal cycle.
-            if (in_array($result['phase'], ['configuration','resolver','connect'], true)) break;
-            continue;
-        }
-        if (gnmi_bridge_now() >= $target) { $defer(); break; }
-        if (gnmi_apply_bridge_output($result['stdout'], $local_data_id, $device_id, $pair['data_source_label'], $target)) {
-            $poll_results[$device_id] = true;
-        }
-    }
-    foreach ($poll_results as $device_id=>$success) {
-        if (gnmi_bridge_now() >= $target) break;
-        db_execute_prepared('UPDATE plugin_gnmi_devices SET last_poll_time=NOW(), last_poll_status=? WHERE id=?',
-            [$success ? 'success' : 'error', $device_id]);
-    }
-    return true;
+    if (!gnmi_queue_active()) return false;
+    $provision_until = gnmi_bridge_now() + max(0, $target - gnmi_bridge_now()) * .2;
+    gnmi_auto_create_missing_data_sources($provision_until);
+    gnmi_auto_create_missing_graphs($provision_until);
+    return gnmi_collect_queue($target);
 }
 
-/** Only successful stdout reaches this boundary; retain ordered backfill and RRD recovery. */
 function gnmi_apply_bridge_output($output, $local_data_id, $device_id, $ds_label, $target) {
     if (gnmi_bridge_now() >= $target || $output === '') return false;
 

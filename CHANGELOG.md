@@ -7,6 +7,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Persist gNMI readings in per-device SQLite queues for verified, ordered replay after missed polls and restarts.
+- Configure graph resolution globally or per device, with independent graph retention, queue sizing and slow-source acknowledgement.
+- Require a fresh gNMI installation and local collector ownership. Run the preflight in the staged archive before installation.
+
 ## [1.0.0-beta.4] - 2026-12-11
 
 ### Fixed

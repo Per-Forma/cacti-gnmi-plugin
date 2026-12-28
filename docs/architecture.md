@@ -10,15 +10,15 @@ gNMI target
     v
 per-device Python daemon
     |
-    | atomic JSON snapshots and buffered samples
+    | atomic per-notification SQLite commits
     v
-runtime storage
+protected local queue
     |
-    | poller bridge
+    | bounded delivery requests
     v
-PHP poller hook
+PHP poller hook and Python delivery worker
     |
-    | rrdtool update
+    | verified rrdtool update
     v
 Cacti-managed RRD files
     |
@@ -47,12 +47,13 @@ runtime state atomically. Daemon control is provided by
 
 ### Poller bridge
 
-`scripts/gnmi_poller_bridge.py` reads the decoupled runtime data and emits the
-timestamped values expected by Cacti data sources. Metric definitions come from
-the Cacti database rather than being hardcoded into the bridge. The PHP poller
-hook validates that output and writes it directly to Cacti-managed RRD files
-with `rrdtool update`; Cacti owns the data-source and graph metadata and renders
-the graphs.
+`include/queue_delivery.php` resolves enabled Cacti bindings on the authorized
+host and sends bounded source lists over a private pipe. The Python worker
+`scripts/gnmi_queue_delivery.py` persists an intent, applies `rrdtool update`
+through the local bindings, then syncs and verifies the RRD before committing
+the confirmed prefix. A worker crash leaves the intent for reconciliation.
+The legacy JSON bridge is retained for standalone tests. Queue delivery has
+no snapshot fallback. See [queue operations](queue.md).
 
 ### Runtime storage
 
@@ -77,8 +78,7 @@ for the threat model and deployment guidance.
 3. Subscription and metric definitions are created for the device.
 4. The poller lifecycle hook creates or updates the daemon configuration.
 5. Configuration changes trigger a controlled daemon restart.
-6. The bridge selects timestamped samples from runtime storage, and the PHP
-   poller hook writes them to Cacti-managed RRD files with `rrdtool update`.
+6. The poller drains qualified readings in order under the local writer lock.
 
 ## Compatibility behavior
 
@@ -95,11 +95,11 @@ apply transport policy.
 
 ## Concurrency and failure isolation
 
-- Atomic file replacement prevents the bridge from reading partial snapshots.
+- Atomic JSON replacement publishes health independently of queue delivery.
 - Advisory locking prevents overlapping poller lifecycle work.
 - Per-device daemons isolate target failures.
 - Staleness checks distinguish a running daemon from fresh telemetry.
 - Backoff prevents tight reconnect loops.
 
-Multi-poller deployments must place runtime storage on a filesystem that
-provides compatible advisory locking semantics.
+This beta only supports the local poller on a single server. Remote pollers
+and shared queue volumes are unsupported.

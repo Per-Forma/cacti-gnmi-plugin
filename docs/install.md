@@ -30,6 +30,10 @@ runs per enabled device with an enabled subscription and metric. Keep Cacti's
 accepted poller interval; 10-second polling is optional and changes a global
 setting affecting all devices and plugins.
 
+Use a single local poller and a private local filesystem for the queue. Before
+installing, review [queue sizing and the compatibility matrix](queue.md).
+The plugin cannot upgrade an existing gNMI installation.
+
 ## 2. Download, verify and stage outside the webroot
 
 Download the archive and matching `.sha256` from the
@@ -135,7 +139,7 @@ umask 022
 "$GNMI_PYTHON" -m venv "$GNMI_PLUGIN_DIR/venv"
 "$GNMI_PLUGIN_DIR/venv/bin/python3" -m pip install -r "$GNMI_PLUGIN_DIR/scripts/requirements.txt"
 "$GNMI_PLUGIN_DIR/venv/bin/python3" -m pip check
-runuser -u "$GNMI_SERVICE_USER" -- "$GNMI_PLUGIN_DIR/venv/bin/python3" -c 'import sys; assert sys.version_info >= (3, 12); import grpc, pygnmi, pymysql, rrdtool, yaml'
+runuser -u "$GNMI_SERVICE_USER" -- "$GNMI_PLUGIN_DIR/venv/bin/python3" -c 'import sys; assert sys.version_info >= (3, 12); import grpc, pygnmi, pymysql, rrdtool, yaml, sqlite3'
 runuser -u "$GNMI_SERVICE_USER" -- "$GNMI_PLUGIN_DIR/venv/bin/python3" -m pip check
 ```
 
@@ -220,7 +224,7 @@ umask 022
 "$1/venv/bin/python3" -m pip install -r "$1/scripts/requirements.txt"
 "$1/venv/bin/python3" -m pip check
 ' sh "$GNMI_PLUGIN_DIR"
-docker exec -u "$GNMI_SERVICE_USER" "$GNMI_CONTAINER" "$GNMI_PLUGIN_DIR/venv/bin/python3" -c 'import sys; assert sys.version_info >= (3, 12); import grpc, pygnmi, pymysql, rrdtool, yaml'
+docker exec -u "$GNMI_SERVICE_USER" "$GNMI_CONTAINER" "$GNMI_PLUGIN_DIR/venv/bin/python3" -c 'import sys; assert sys.version_info >= (3, 12); import grpc, pygnmi, pymysql, rrdtool, yaml, sqlite3'
 docker exec -u "$GNMI_SERVICE_USER" "$GNMI_CONTAINER" "$GNMI_PLUGIN_DIR/venv/bin/python3" -m pip check
 ```
 

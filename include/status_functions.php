@@ -11,6 +11,7 @@ if (!defined('CACTI_VERSION')) {
 }
 
 require_once __DIR__ . '/access.php';
+require_once __DIR__ . '/queue_status.php';
 require_once __DIR__ . '/log_retention.php';
 
 /**
@@ -238,6 +239,14 @@ function gnmi_get_dashboard_summary() {
 			? gnmi_calculate_health_status($daemon_status, $data_age_seconds, $device['last_poll_status'])
 			: 'paused';
 
+		$q = gnmi_queue_snapshot($device_id);
+		if ($collection_enabled && $q) {
+			if (in_array($q['status'], ['paused','error','critical'], true) || $q['age']>30) {
+				$health = 'critical';
+			} elseif ($health !== 'critical' && ($q['status'] !== 'ok' || $device['last_poll_status']==='partial')) {
+				$health = 'warning';
+			}
+		}
 		$summary[] = array(
 			'device_id' => $device_id,
 			'enabled' => $collection_enabled ? 1 : 0,
@@ -390,6 +399,11 @@ function gnmi_get_data_freshness($device_id) {
 		return null;
 	}
 
+	$q = gnmi_queue_snapshot($device_id);
+	if ($q) {
+		$latest = max(array_merge([0], array_column($q['sources'], 'last_epoch')));
+		return $latest ? max(0, time() - $latest) : null;
+	}
 	$last_modified = filemtime($json_file);
 	if ($last_modified === false) {
 		return null;

@@ -67,6 +67,9 @@ def test_rejects_unlisted_file(tmp_path):
 def complete_files():
     names = ('MANIFEST.md', 'RELEASE_NOTES.md', 'gnmi/INFO', 'gnmi/setup.php',
              'gnmi/ajax_handler.php', 'gnmi/include/subscription_actions.php',
+             'gnmi/scripts/gnmi_queue.py', 'gnmi/scripts/gnmi_queue_delivery.py',
+             'gnmi/scripts/gnmi_queue_preflight.php', 'gnmi/include/queue_profiles.php',
+             'gnmi/include/queue.php', 'gnmi/include/queue_delivery.php', 'gnmi/include/queue_status.php',
              'gnmi/scripts/requirements.txt', 'gnmi/scripts/gnmi_daemon.py',
              'gnmi/scripts/gnmi_database_config.php', 'gnmi/include/database_config.php',
              'gnmi/include/poller_bridge.php', 'docs/install.md', 'gnmi/docs/install.md')

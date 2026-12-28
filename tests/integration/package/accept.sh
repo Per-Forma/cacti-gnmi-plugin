@@ -52,6 +52,7 @@ docker cp "$script_dir/access_fixture.php" "$container:/tmp/access-fixture.php"
 # Keep fixture timing independent of the disposable cron scheduler.
 docker exec -u root "$container" service cron stop >/dev/null
 stage=legacy_preflight
+docker exec -u www-data "$container" php "$plugin/scripts/gnmi_queue_preflight.php"
 docker exec -u www-data "$container" php "$plugin/tests/integration/cacti_compat/test_legacy_schema_guard_real.php"
 manage() {
   docker exec -u www-data "$container" php /var/www/html/cacti/cli/plugin_manage.php --plugin=gnmi "$@"
@@ -77,6 +78,8 @@ docker exec -u www-data "$container" sh -c '
     for test in /var/www/html/cacti/plugins/gnmi/tests/$suite/*.php; do php "$test"; done
   done
 ' >"$evidence/php-harnesses.txt" 2>&1
+stage=persistent_queue
+docker exec -u www-data -e GNMI_QUEUE_FIXTURE=disposable "$container" php "$plugin/tests/integration/cacti_compat/test_queue_real.php" >"$evidence/queue.json" 2>&1
 stage=bridge_database
 for test in "$repo_root"/tests/poller_bridge/*.php; do
   docker exec -u www-data "$container" php "$plugin/tests/poller_bridge/$(basename "$test")"

@@ -1,5 +1,21 @@
 # gNMI Plugin — Manual Test Plan
 
+## Queue release checks
+
+Run the matrix and fault tests in `tests/test_persistent_queue.py`. Compare
+RRDtool rates and UNKNOWN masks against independent uninterrupted files.
+Use the package harness on Cacti 1.2.25 and 1.2.31 for fresh installation,
+real queue delivery, graph metadata, HTTP access control and uninstall.
+The standalone legacy bridge tests are regression controls only.
+
+On a disposable clone, use `python tests/integration/queue_benchmark.py --devices 30 --interfaces 48`
+for a synthetic component benchmark. Repeat with 24 interfaces and five-second
+samples. Record file creation separately from steady-state writes. Test the full
+scheduler with 30 live sessions, a six-hour outage, six hours of catch-up and
+a 72-hour soak. Require no unaccounted inputs or impact on unrelated polling.
+See [queue operations](queue.md) before starting.
+
+
 A manual validation checklist for the gNMI Telemetry plugin, covering typical
 user flows and error scenarios. Run it after a fresh install or before a release.
 
